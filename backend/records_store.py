@@ -1,12 +1,13 @@
 import json
 import os
+import sqlite3
 import uuid
-import io
-import qrcode
 from datetime import datetime
 from typing import Dict, Any, List, Optional
+import qrcode
+import io
 
-DATA_FILE = os.path.join(os.path.dirname(__file__), "data", "db.json")
+DB_PATH = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(__file__), "data", "medisync.db")
 
 DEFAULT_HOSPITALS = [
     {
@@ -53,6 +54,7 @@ DEFAULT_DOCTORS = [
         "hospital_id": "hosp_1",
         "available_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
         "available_time": "09:00 AM - 04:00 PM",
+        "off_dates": [],
         "avatar": "👩‍⚕️",
         "email": "sjenkins@metrohealthcity.org"
     },
@@ -65,6 +67,7 @@ DEFAULT_DOCTORS = [
         "hospital_id": "hosp_1",
         "available_days": ["Mon", "Wed", "Fri", "Sat"],
         "available_time": "10:00 AM - 05:00 PM",
+        "off_dates": [],
         "avatar": "👨‍⚕️",
         "email": "rmehta@metrohealthcity.org"
     },
@@ -77,6 +80,7 @@ DEFAULT_DOCTORS = [
         "hospital_id": "hosp_1",
         "available_days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
         "available_time": "08:30 AM - 03:30 PM",
+        "off_dates": [],
         "avatar": "👩‍⚕️",
         "email": "erostova@metrohealthcity.org"
     },
@@ -89,6 +93,7 @@ DEFAULT_DOCTORS = [
         "hospital_id": "hosp_1",
         "available_days": ["Tue", "Thu", "Sat"],
         "available_time": "11:00 AM - 06:00 PM",
+        "off_dates": [],
         "avatar": "👨‍⚕️",
         "email": "mchen@metrohealthcity.org"
     }
@@ -101,8 +106,8 @@ DEFAULT_USERS = [
         "password": "patient123",
         "name": "Sarah Connor",
         "role": "patient",
-        "phone": "+1 (555) 019-2834",
-        "mrn": "MRN-78219"
+        "mrn": "MRN-78219",
+        "phone": "+1 (555) 019-2834"
     },
     {
         "uid": "usr_doctor_1",
@@ -111,7 +116,8 @@ DEFAULT_USERS = [
         "name": "Dr. Sarah Jenkins",
         "role": "doctor",
         "doctor_id": "doc_1",
-        "phone": "+1 (555) 014-9981"
+        "specialty": "Cardiology",
+        "phone": "+1 (555) 014-8892"
     },
     {
         "uid": "usr_admin_1",
@@ -124,157 +130,401 @@ DEFAULT_USERS = [
     }
 ]
 
+
 class RecordsStore:
+    """SQLite-backed relational store for MediSync users, doctors, hospitals, reports, pairings, and appointments."""
+
     def __init__(self):
         self._ensure_db()
 
+    def _connect(self) -> sqlite3.Connection:
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
     def _ensure_db(self):
-        os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-        if not os.path.exists(DATA_FILE):
-            initial_data = {
-                "users": DEFAULT_USERS,
-                "hospitals": DEFAULT_HOSPITALS,
-                "doctors": DEFAULT_DOCTORS,
-                "reports": {},
-                "appointments": [],
-                "pairings": [
-                    {
-                        "id": "pair_init_1",
-                        "patient_name": "Sarah Connor",
-                        "doctor_id": "doc_1",
-                        "doctor_name": "Dr. Sarah Jenkins",
-                        "specialty": "Cardiology",
-                        "status": "Active",
-                        "created_at": datetime.now().isoformat()
-                    }
-                ],
-                "hospital_pairings": [
-                    {
-                        "id": "hosp_pair_1",
-                        "patient_name": "Sarah Connor",
-                        "hospital_id": "hosp_1",
-                        "hospital_name": "MediSync Metro Health City",
-                        "mrn": "MRN-78219",
-                        "status": "Active",
-                        "created_at": datetime.now().isoformat()
-                    }
-                ]
-            }
-            self._save(initial_data)
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    uid TEXT PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    phone TEXT DEFAULT '',
+                    mrn TEXT,
+                    doctor_id TEXT,
+                    hospital_id TEXT,
+                    specialty TEXT,
+                    created_at TEXT
+                );
 
-    def _load(self) -> Dict[str, Any]:
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if "users" not in data:
-                    data["users"] = DEFAULT_USERS
-                if "hospitals" not in data:
-                    data["hospitals"] = DEFAULT_HOSPITALS
-                if "pairings" not in data:
-                    data["pairings"] = []
-                if "hospital_pairings" not in data:
-                    data["hospital_pairings"] = []
-                return data
-        except Exception:
-            return {
-                "users": DEFAULT_USERS,
-                "hospitals": DEFAULT_HOSPITALS,
-                "doctors": DEFAULT_DOCTORS,
-                "reports": {},
-                "appointments": [],
-                "pairings": [],
-                "hospital_pairings": []
-            }
+                CREATE TABLE IF NOT EXISTS hospitals (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    address TEXT DEFAULT '',
+                    phone TEXT DEFAULT '',
+                    email TEXT DEFAULT '',
+                    departments_json TEXT DEFAULT '[]',
+                    doctor_ids_json TEXT DEFAULT '[]',
+                    rating REAL DEFAULT 4.8,
+                    is_verified INTEGER DEFAULT 1
+                );
 
-    def _save(self, data: Dict[str, Any]):
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+                CREATE TABLE IF NOT EXISTS doctors (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    specialty TEXT NOT NULL,
+                    qualification TEXT DEFAULT '',
+                    hospital TEXT DEFAULT '',
+                    hospital_id TEXT DEFAULT '',
+                    available_days_json TEXT DEFAULT '[]',
+                    available_time TEXT DEFAULT '',
+                    off_dates_json TEXT DEFAULT '[]',
+                    avatar TEXT DEFAULT '',
+                    email TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS reports (
+                    id TEXT PRIMARY KEY,
+                    token TEXT UNIQUE NOT NULL,
+                    patient_name TEXT NOT NULL,
+                    filename TEXT DEFAULT '',
+                    file_path TEXT DEFAULT '',
+                    report_type TEXT DEFAULT 'Laboratory Pathology',
+                    source TEXT DEFAULT 'Uploaded by Patient',
+                    report_notes TEXT,
+                    extracted_raw_text TEXT DEFAULT '',
+                    analysis_json TEXT DEFAULT '{}',
+                    doctor_notes_json TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pairings (
+                    id TEXT PRIMARY KEY,
+                    patient_name TEXT NOT NULL,
+                    doctor_id TEXT NOT NULL,
+                    doctor_name TEXT NOT NULL,
+                    specialty TEXT DEFAULT '',
+                    hospital TEXT DEFAULT '',
+                    status TEXT DEFAULT 'Active',
+                    notes TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS hospital_pairings (
+                    id TEXT PRIMARY KEY,
+                    patient_name TEXT NOT NULL,
+                    hospital_id TEXT NOT NULL,
+                    hospital_name TEXT NOT NULL,
+                    mrn TEXT NOT NULL,
+                    status TEXT DEFAULT 'Active',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS appointments (
+                    id TEXT PRIMARY KEY,
+                    patient_name TEXT NOT NULL,
+                    patient_phone TEXT DEFAULT '',
+                    doctor_id TEXT NOT NULL,
+                    doctor_name TEXT DEFAULT '',
+                    doctor_specialty TEXT DEFAULT '',
+                    hospital TEXT DEFAULT '',
+                    date TEXT NOT NULL,
+                    time TEXT NOT NULL,
+                    reason TEXT DEFAULT '',
+                    report_token TEXT,
+                    status TEXT DEFAULT 'Confirmed',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+            # Seed defaults only if tables are empty
+            if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+                for u in DEFAULT_USERS:
+                    conn.execute(
+                        """
+                        INSERT INTO users (uid, email, password, name, role, phone, mrn, doctor_id, hospital_id, specialty, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            u["uid"], u["email"].lower(), u["password"], u["name"], u["role"],
+                            u.get("phone", ""), u.get("mrn"), u.get("doctor_id"),
+                            u.get("hospital_id"), u.get("specialty"), datetime.now().isoformat()
+                        )
+                    )
+
+            if conn.execute("SELECT COUNT(*) FROM hospitals").fetchone()[0] == 0:
+                for h in DEFAULT_HOSPITALS:
+                    conn.execute(
+                        """
+                        INSERT INTO hospitals (id, name, address, phone, email, departments_json, doctor_ids_json, rating, is_verified)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            h["id"], h["name"], h["address"], h["phone"], h["email"],
+                            json.dumps(h["departments"]), json.dumps(h["doctor_ids"]),
+                            h["rating"], 1 if h.get("is_verified", True) else 0
+                        )
+                    )
+
+            if conn.execute("SELECT COUNT(*) FROM doctors").fetchone()[0] == 0:
+                for d in DEFAULT_DOCTORS:
+                    conn.execute(
+                        """
+                        INSERT INTO doctors (id, name, specialty, qualification, hospital, hospital_id, available_days_json, available_time, off_dates_json, avatar, email)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            d["id"], d["name"], d["specialty"], d["qualification"],
+                            d["hospital"], d["hospital_id"], json.dumps(d["available_days"]),
+                            d["available_time"], json.dumps(d.get("off_dates", [])),
+                            d.get("avatar", ""), d.get("email", "")
+                        )
+                    )
+
+            if conn.execute("SELECT COUNT(*) FROM pairings").fetchone()[0] == 0:
+                conn.execute(
+                    """
+                    INSERT INTO pairings (id, patient_name, doctor_id, doctor_name, specialty, hospital, status, notes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "pair_init_1", "Sarah Connor", "doc_1", "Dr. Sarah Jenkins",
+                        "Cardiology", "MediSync Metro Health City", "Active",
+                        "Primary care pairing", datetime.now().isoformat()
+                    )
+                )
+
+            if conn.execute("SELECT COUNT(*) FROM hospital_pairings").fetchone()[0] == 0:
+                conn.execute(
+                    """
+                    INSERT INTO hospital_pairings (id, patient_name, hospital_id, hospital_name, mrn, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "hosp_pair_1", "Sarah Connor", "hosp_1",
+                        "MediSync Metro Health City", "MRN-78219", "Active",
+                        datetime.now().isoformat()
+                    )
+                )
+
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row, include_password: bool = False) -> Dict[str, Any]:
+        u = dict(row)
+        if not include_password:
+            u.pop("password", None)
+        return u
+
+    @staticmethod
+    def _row_to_hospital(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "address": row["address"],
+            "phone": row["phone"],
+            "email": row["email"],
+            "departments": json.loads(row["departments_json"] or "[]"),
+            "doctor_ids": json.loads(row["doctor_ids_json"] or "[]"),
+            "rating": row["rating"],
+            "is_verified": bool(row["is_verified"]),
+        }
+
+    @staticmethod
+    def _row_to_doctor(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "specialty": row["specialty"],
+            "qualification": row["qualification"],
+            "hospital": row["hospital"],
+            "hospital_id": row["hospital_id"],
+            "available_days": json.loads(row["available_days_json"] or "[]"),
+            "available_time": row["available_time"],
+            "off_dates": json.loads(row["off_dates_json"] or "[]"),
+            "avatar": row["avatar"],
+            "email": row["email"],
+        }
+
+    @staticmethod
+    def _row_to_report(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "token": row["token"],
+            "patient_name": row["patient_name"],
+            "filename": row["filename"],
+            "file_path": row["file_path"],
+            "report_type": row["report_type"],
+            "source": row["source"],
+            "report_notes": row["report_notes"],
+            "extracted_raw_text": row["extracted_raw_text"],
+            "analysis": json.loads(row["analysis_json"] or "{}"),
+            "doctor_notes": json.loads(row["doctor_notes_json"] or "[]"),
+            "created_at": row["created_at"],
+        }
 
     # ------------------ Auth & User Operations ------------------
 
     def authenticate_user(self, email: str, password: str, role: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        data = self._load()
-        users = data.get("users", DEFAULT_USERS)
-        for u in users:
-            if u.get("email", "").lower() == email.strip().lower() and u.get("password") == password.strip():
-                if role and u.get("role") != role:
-                    continue
-                safe_user = dict(u)
-                safe_user.pop("password", None)
-                return safe_user
-        return None
+        with self._connect() as conn:
+            if role:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE LOWER(email) = ? AND password = ? AND role = ?",
+                    (email.strip().lower(), password.strip(), role)
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE LOWER(email) = ? AND password = ?",
+                    (email.strip().lower(), password.strip())
+                ).fetchone()
+            return self._row_to_user(row) if row else None
 
     def register_user(self, user_data: Dict[str, Any]) -> Dict[str, Any]:
-        data = self._load()
-        users = data.get("users", [])
         email = user_data.get("email", "").strip().lower()
-        for u in users:
-            if u.get("email", "").lower() == email:
+        if not email:
+            raise ValueError("Email is required")
+
+        with self._connect() as conn:
+            existing = conn.execute("SELECT uid FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+            if existing:
                 raise ValueError("User with this email already exists")
 
-        user_data["uid"] = f"usr_{uuid.uuid4().hex[:8]}"
-        user_data["created_at"] = datetime.now().isoformat()
-        if user_data.get("role") == "patient" and not user_data.get("mrn"):
-            user_data["mrn"] = f"MRN-{uuid.uuid4().hex[:5].upper()}"
+            uid = f"usr_{uuid.uuid4().hex[:8]}"
+            created_at = datetime.now().isoformat()
+            role = user_data.get("role", "patient")
+            mrn = user_data.get("mrn")
+            if role == "patient" and not mrn:
+                mrn = f"MRN-{uuid.uuid4().hex[:5].upper()}"
 
-        users.append(user_data)
-        data["users"] = users
-        self._save(data)
+            doctor_id = user_data.get("doctor_id")
+            if role == "doctor" and not doctor_id:
+                doctor_id = f"doc_{uuid.uuid4().hex[:6]}"
+                conn.execute(
+                    """
+                    INSERT INTO doctors (id, name, specialty, qualification, hospital, hospital_id, available_days_json, available_time, off_dates_json, avatar, email)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doctor_id, user_data["name"], user_data.get("specialty") or "General Medicine",
+                        "MD", "MediSync Metro Health City", "hosp_1",
+                        json.dumps(["Mon", "Tue", "Wed", "Thu", "Fri"]), "09:00 AM - 04:00 PM",
+                        json.dumps([]), "👨‍⚕️", email
+                    )
+                )
 
-        safe = dict(user_data)
-        safe.pop("password", None)
-        return safe
+            conn.execute(
+                """
+                INSERT INTO users (uid, email, password, name, role, phone, mrn, doctor_id, hospital_id, specialty, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid, email, user_data.get("password", ""), user_data["name"], role,
+                    user_data.get("phone", ""), mrn, doctor_id,
+                    user_data.get("hospital_id"), user_data.get("specialty"), created_at
+                )
+            )
+            row = conn.execute("SELECT * FROM users WHERE uid = ?", (uid,)).fetchone()
+            return self._row_to_user(row)
+
+    def update_user_profile(self, uid: str, name: Optional[str] = None, phone: Optional[str] = None, specialty: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE uid = ?", (uid,)).fetchone()
+            if not row:
+                return None
+            new_name = name.strip() if name and name.strip() else row["name"]
+            new_phone = phone.strip() if phone is not None else row["phone"]
+            new_spec = specialty.strip() if specialty is not None else row["specialty"]
+            conn.execute(
+                "UPDATE users SET name = ?, phone = ?, specialty = ? WHERE uid = ?",
+                (new_name, new_phone, new_spec, uid)
+            )
+            updated = conn.execute("SELECT * FROM users WHERE uid = ?", (uid,)).fetchone()
+            return self._row_to_user(updated)
+
+    def change_password(self, uid: str, current_password: str, new_password: str) -> bool:
+        if not new_password or len(new_password.strip()) < 6:
+            raise ValueError("New password must be at least 6 characters")
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE uid = ?", (uid,)).fetchone()
+            if not row or row["password"] != current_password.strip():
+                return False
+            conn.execute("UPDATE users SET password = ? WHERE uid = ?", (new_password.strip(), uid))
+            return True
 
     # ------------------ Hospital Operations ------------------
 
     def get_hospitals(self) -> List[Dict[str, Any]]:
-        data = self._load()
-        return data.get("hospitals", DEFAULT_HOSPITALS)
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM hospitals").fetchall()
+            return [self._row_to_hospital(r) for r in rows]
 
     def get_hospital_by_id(self, hosp_id: str) -> Optional[Dict[str, Any]]:
-        for h in self.get_hospitals():
-            if h["id"] == hosp_id:
-                return h
-        return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM hospitals WHERE id = ?", (hosp_id,)).fetchone()
+            return self._row_to_hospital(row) if row else None
 
     def pair_patient_with_hospital(self, patient_name: str, hospital_id: str) -> Dict[str, Any]:
-        data = self._load()
         hosp = self.get_hospital_by_id(hospital_id)
         if not hosp:
             raise ValueError("Hospital not found")
 
-        # Check existing
-        for hp in data.get("hospital_pairings", []):
-            if hp.get("patient_name", "").lower() == patient_name.lower() and hp.get("hospital_id") == hospital_id:
-                return hp
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM hospital_pairings WHERE LOWER(patient_name) = ? AND hospital_id = ?",
+                (patient_name.lower(), hospital_id)
+            ).fetchone()
+            if existing:
+                return dict(existing)
 
-        pairing = {
-            "id": f"hp_{uuid.uuid4().hex[:8]}",
-            "patient_name": patient_name,
-            "hospital_id": hospital_id,
-            "hospital_name": hosp["name"],
-            "mrn": f"MRN-{uuid.uuid4().hex[:5].upper()}",
-            "status": "Active",
-            "created_at": datetime.now().isoformat()
-        }
-        data.setdefault("hospital_pairings", []).append(pairing)
-        self._save(data)
-        return pairing
+            pairing = {
+                "id": f"hp_{uuid.uuid4().hex[:8]}",
+                "patient_name": patient_name,
+                "hospital_id": hospital_id,
+                "hospital_name": hosp["name"],
+                "mrn": f"MRN-{uuid.uuid4().hex[:5].upper()}",
+                "status": "Active",
+                "created_at": datetime.now().isoformat()
+            }
+            conn.execute(
+                """
+                INSERT INTO hospital_pairings (id, patient_name, hospital_id, hospital_name, mrn, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pairing["id"], pairing["patient_name"], pairing["hospital_id"],
+                    pairing["hospital_name"], pairing["mrn"], pairing["status"], pairing["created_at"]
+                )
+            )
+            return pairing
 
     def list_hospital_pairings(self, patient_name: Optional[str] = None) -> List[Dict[str, Any]]:
-        data = self._load()
-        hps = data.get("hospital_pairings", [])
-        if patient_name:
-            hps = [p for p in hps if patient_name.lower() in p.get("patient_name", "").lower()]
-        return hps
+        with self._connect() as conn:
+            if patient_name:
+                rows = conn.execute(
+                    "SELECT * FROM hospital_pairings WHERE LOWER(patient_name) LIKE ?",
+                    (f"%{patient_name.lower()}%",)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM hospital_pairings").fetchall()
+            return [dict(r) for r in rows]
 
     def get_hospital_analytics(self, hospital_id: str) -> Dict[str, Any]:
-        data = self._load()
         hosp = self.get_hospital_by_id(hospital_id)
-        appts = [a for a in data.get("appointments", []) if a.get("hospital") == (hosp["name"] if hosp else "")]
-        paired_count = len([p for p in data.get("hospital_pairings", []) if p.get("hospital_id") == hospital_id])
+        hosp_name = hosp["name"] if hosp else ""
+        with self._connect() as conn:
+            appts = [
+                dict(r) for r in conn.execute(
+                    "SELECT * FROM appointments WHERE hospital = ?", (hosp_name,)
+                ).fetchall()
+            ]
+            paired_count = conn.execute(
+                "SELECT COUNT(*) FROM hospital_pairings WHERE hospital_id = ?", (hospital_id,)
+            ).fetchone()[0]
 
-        dept_counts = {}
+        dept_counts: Dict[str, int] = {}
         for a in appts:
             spec = a.get("doctor_specialty", "General")
             dept_counts[spec] = dept_counts.get(spec, 0) + 1
@@ -292,164 +542,231 @@ class RecordsStore:
     # ------------------ Doctor Operations ------------------
 
     def get_doctors(self) -> List[Dict[str, Any]]:
-        data = self._load()
-        return data.get("doctors", DEFAULT_DOCTORS)
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM doctors").fetchall()
+            return [self._row_to_doctor(r) for r in rows]
 
     def get_doctor_by_id(self, doc_id: str) -> Optional[Dict[str, Any]]:
-        for d in self.get_doctors():
-            if d["id"] == doc_id:
-                return d
-        return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
+            return self._row_to_doctor(row) if row else None
 
-    def update_doctor_schedule(self, doc_id: str, available_days: List[str], available_time: Optional[str] = None, off_dates: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
-        data = self._load()
-        doctors = data.get("doctors", DEFAULT_DOCTORS)
-        for d in doctors:
-            if d["id"] == doc_id:
-                d["available_days"] = available_days
-                if available_time:
-                    d["available_time"] = available_time
-                if off_dates is not None:
-                    d["off_dates"] = off_dates
-                data["doctors"] = doctors
-                self._save(data)
-                return d
-        return None
+    def update_doctor_schedule(
+        self,
+        doc_id: str,
+        available_days: List[str],
+        available_time: Optional[str] = None,
+        off_dates: Optional[List[str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
+            if not row:
+                return None
+            new_time = available_time if available_time else row["available_time"]
+            new_off = json.dumps(off_dates) if off_dates is not None else row["off_dates_json"]
+            conn.execute(
+                "UPDATE doctors SET available_days_json = ?, available_time = ?, off_dates_json = ? WHERE id = ?",
+                (json.dumps(available_days), new_time, new_off, doc_id)
+            )
+            updated = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
+            return self._row_to_doctor(updated)
 
     # ------------------ Pairing Operations (Layer 2) ------------------
 
     def create_pairing(self, patient_name: str, doctor_id: str, notes: Optional[str] = None) -> Dict[str, Any]:
-        data = self._load()
         doc = self.get_doctor_by_id(doctor_id)
         if not doc:
             raise ValueError("Doctor not found")
 
-        # Check existing
-        for p in data.get("pairings", []):
-            if p.get("patient_name", "").lower() == patient_name.lower() and p.get("doctor_id") == doctor_id:
-                return p
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM pairings WHERE LOWER(patient_name) = ? AND doctor_id = ?",
+                (patient_name.lower(), doctor_id)
+            ).fetchone()
+            if existing:
+                return dict(existing)
 
-        pairing = {
-            "id": f"pair_{uuid.uuid4().hex[:8]}",
-            "patient_name": patient_name,
-            "doctor_id": doctor_id,
-            "doctor_name": doc["name"],
-            "specialty": doc["specialty"],
-            "hospital": doc.get("hospital", "MediSync Health"),
-            "status": "Active",
-            "notes": notes or "Patient initiated primary care pairing",
-            "created_at": datetime.now().isoformat()
-        }
-        data.setdefault("pairings", []).append(pairing)
-        self._save(data)
-        return pairing
+            pairing = {
+                "id": f"pair_{uuid.uuid4().hex[:8]}",
+                "patient_name": patient_name,
+                "doctor_id": doctor_id,
+                "doctor_name": doc["name"],
+                "specialty": doc["specialty"],
+                "hospital": doc.get("hospital", "MediSync Health"),
+                "status": "Active",
+                "notes": notes or "Patient initiated primary care pairing",
+                "created_at": datetime.now().isoformat()
+            }
+            conn.execute(
+                """
+                INSERT INTO pairings (id, patient_name, doctor_id, doctor_name, specialty, hospital, status, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pairing["id"], pairing["patient_name"], pairing["doctor_id"],
+                    pairing["doctor_name"], pairing["specialty"], pairing["hospital"],
+                    pairing["status"], pairing["notes"], pairing["created_at"]
+                )
+            )
+            return pairing
 
     def list_pairings(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None) -> List[Dict[str, Any]]:
-        data = self._load()
-        pairs = data.get("pairings", [])
+        query = "SELECT * FROM pairings WHERE 1=1"
+        params: List[Any] = []
         if doctor_id:
-            pairs = [p for p in pairs if p.get("doctor_id") == doctor_id]
+            query += " AND doctor_id = ?"
+            params.append(doctor_id)
         if patient_name:
-            pairs = [p for p in pairs if patient_name.lower() in p.get("patient_name", "").lower()]
-        return pairs
+            query += " AND LOWER(patient_name) LIKE ?"
+            params.append(f"%{patient_name.lower()}%")
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [dict(r) for r in rows]
 
     # ------------------ Medical Reports Vault (Layer 1 & 3) ------------------
 
     def save_report(self, report_data: Dict[str, Any]) -> str:
-        data = self._load()
         report_id = report_data.get("id") or f"rep_{uuid.uuid4().hex[:8]}"
+        token = report_data.get("token") or f"TK-{uuid.uuid4().hex[:6].upper()}"
+        created_at = report_data.get("created_at") or datetime.now().isoformat()
+        report_type = report_data.get("report_type") or "Laboratory Pathology"
+        source = report_data.get("source") or "Uploaded by Patient"
+
         report_data["id"] = report_id
-        report_data["token"] = report_data.get("token") or f"TK-{uuid.uuid4().hex[:6].upper()}"
-        report_data["created_at"] = report_data.get("created_at") or datetime.now().isoformat()
-        report_data["report_type"] = report_data.get("report_type") or "Laboratory Pathology"
-        report_data["source"] = report_data.get("source") or "Uploaded by Patient"
-        
-        data["reports"][report_id] = report_data
-        self._save(data)
+        report_data["token"] = token
+        report_data["created_at"] = created_at
+        report_data["report_type"] = report_type
+        report_data["source"] = source
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO reports
+                (id, token, patient_name, filename, file_path, report_type, source, report_notes, extracted_raw_text, analysis_json, doctor_notes_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report_id, token, report_data.get("patient_name", "Anonymous Patient"),
+                    report_data.get("filename", ""), report_data.get("file_path", ""),
+                    report_type, source, report_data.get("report_notes"),
+                    report_data.get("extracted_raw_text", ""),
+                    json.dumps(report_data.get("analysis", {})),
+                    json.dumps(report_data.get("doctor_notes", [])),
+                    created_at
+                )
+            )
         return report_id
 
     def get_report(self, report_id: str) -> Optional[Dict[str, Any]]:
-        data = self._load()
-        return data.get("reports", {}).get(report_id)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+            return self._row_to_report(row) if row else None
 
     def get_report_by_token(self, token: str) -> Optional[Dict[str, Any]]:
-        data = self._load()
-        token_upper = token.strip().upper()
-        for r_id, r in data.get("reports", {}).items():
-            if r.get("token", "").upper() == token_upper or r_id == token:
-                return r
-        return None
+        token_clean = token.strip()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reports WHERE UPPER(token) = ? OR id = ?",
+                (token_clean.upper(), token_clean)
+            ).fetchone()
+            return self._row_to_report(row) if row else None
 
     def list_reports(self, patient_name: Optional[str] = None, report_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        data = self._load()
-        reports = list(data.get("reports", {}).values())
+        query = "SELECT * FROM reports WHERE 1=1"
+        params: List[Any] = []
         if patient_name:
-            reports = [r for r in reports if patient_name.lower() in r.get("patient_name", "").lower()]
+            query += " AND LOWER(patient_name) LIKE ?"
+            params.append(f"%{patient_name.lower()}%")
         if report_type:
-            reports = [r for r in reports if report_type.lower() in r.get("report_type", "").lower()]
-        reports.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-        return reports
+            query += " AND LOWER(report_type) LIKE ?"
+            params.append(f"%{report_type.lower()}%")
+        query += " ORDER BY created_at DESC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._row_to_report(r) for r in rows]
 
     def delete_report(self, report_id: str) -> bool:
-        data = self._load()
-        if report_id in data.get("reports", {}):
-            del data["reports"][report_id]
-            self._save(data)
-            return True
-        return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM reports WHERE id = ?", (report_id,))
+            return cur.rowcount > 0
 
     def add_doctor_notes(self, report_id: str, doctor_name: str, notes: str, prescription: Optional[str] = None) -> bool:
-        data = self._load()
-        if report_id in data.get("reports", {}):
-            report = data["reports"][report_id]
-            doctor_entries = report.get("doctor_notes", [])
-            doctor_entries.append({
+        with self._connect() as conn:
+            row = conn.execute("SELECT doctor_notes_json FROM reports WHERE id = ?", (report_id,)).fetchone()
+            if not row:
+                return False
+            entries = json.loads(row["doctor_notes_json"] or "[]")
+            entries.append({
                 "id": str(uuid.uuid4()),
                 "doctor_name": doctor_name,
                 "notes": notes,
                 "prescription": prescription or "",
                 "created_at": datetime.now().isoformat()
             })
-            report["doctor_notes"] = doctor_entries
-            self._save(data)
+            conn.execute(
+                "UPDATE reports SET doctor_notes_json = ? WHERE id = ?",
+                (json.dumps(entries), report_id)
+            )
             return True
-        return False
 
     # ------------------ Appointments ------------------
 
     def book_appointment(self, appointment_data: Dict[str, Any]) -> Dict[str, Any]:
-        data = self._load()
         appt_id = f"apt_{uuid.uuid4().hex[:8]}"
+        created_at = datetime.now().isoformat()
+        status = appointment_data.get("status", "Confirmed")
         appointment_data["id"] = appt_id
-        appointment_data["created_at"] = datetime.now().isoformat()
-        appointment_data["status"] = appointment_data.get("status", "Confirmed")
-        
-        data.setdefault("appointments", []).append(appointment_data)
-        self._save(data)
+        appointment_data["created_at"] = created_at
+        appointment_data["status"] = status
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO appointments
+                (id, patient_name, patient_phone, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    appt_id,
+                    appointment_data.get("patient_name", ""),
+                    appointment_data.get("patient_phone", ""),
+                    appointment_data.get("doctor_id", ""),
+                    appointment_data.get("doctor_name", ""),
+                    appointment_data.get("doctor_specialty", ""),
+                    appointment_data.get("hospital", ""),
+                    appointment_data.get("date", ""),
+                    appointment_data.get("time", ""),
+                    appointment_data.get("reason", ""),
+                    appointment_data.get("report_token"),
+                    status,
+                    created_at
+                )
+            )
         return appointment_data
 
     def list_appointments(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, hospital_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        data = self._load()
-        appts = data.get("appointments", [])
+        query = "SELECT * FROM appointments WHERE 1=1"
+        params: List[Any] = []
         if doctor_id:
-            appts = [a for a in appts if a.get("doctor_id") == doctor_id]
+            query += " AND doctor_id = ?"
+            params.append(doctor_id)
         if patient_name:
-            appts = [a for a in appts if patient_name.lower() in a.get("patient_name", "").lower()]
+            query += " AND LOWER(patient_name) LIKE ?"
+            params.append(f"%{patient_name.lower()}%")
         if hospital_id:
             hosp = self.get_hospital_by_id(hospital_id)
             if hosp:
-                appts = [a for a in appts if a.get("hospital") == hosp["name"]]
-        appts.sort(key=lambda x: (x.get("date", ""), x.get("time", "")))
-        return appts
+                query += " AND hospital = ?"
+                params.append(hosp["name"])
+        query += " ORDER BY date ASC, time ASC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [dict(r) for r in rows]
 
     def update_appointment_status(self, appt_id: str, new_status: str) -> bool:
-        data = self._load()
-        for a in data.get("appointments", []):
-            if a.get("id") == appt_id:
-                a["status"] = new_status
-                self._save(data)
-                return True
-        return False
+        with self._connect() as conn:
+            cur = conn.execute("UPDATE appointments SET status = ? WHERE id = ?", (new_status, appt_id))
+            return cur.rowcount > 0
 
     def generate_qr_code(self, token: str, base_url: str = "http://127.0.0.1:8000") -> bytes:
         qr_url = f"{base_url}/?portal=doctor&token={token}"
@@ -462,10 +779,11 @@ class RecordsStore:
         qr.add_data(qr_url)
         qr.make(fit=True)
         img = qr.make_image(fill_color="#0D9488", back_color="#FFFFFF")
-        
+
         buffer = io.BytesIO()
         img.save(buffer, format="PNG")
         buffer.seek(0)
         return buffer.getvalue()
+
 
 records_store = RecordsStore()

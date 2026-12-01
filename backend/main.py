@@ -82,6 +82,17 @@ class RegisterRequest(BaseModel):
     specialty: Optional[str] = None
     hospital_id: Optional[str] = None
 
+class ProfileUpdateRequest(BaseModel):
+    uid: str
+    name: Optional[str] = None
+    phone: Optional[str] = None
+    specialty: Optional[str] = None
+
+class ChangePasswordRequest(BaseModel):
+    uid: str
+    current_password: str
+    new_password: str
+
 class DoctorNotesRequest(BaseModel):
     doctor_name: str
     notes: str
@@ -158,6 +169,28 @@ async def register(req: RegisterRequest):
         }
         created = records_store.register_user(user_dict)
         return {"success": True, "user": created, "token": f"jwt_{created['uid']}_session"}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.put("/api/auth/profile")
+async def update_profile(req: ProfileUpdateRequest):
+    updated = records_store.update_user_profile(
+        uid=req.uid,
+        name=req.name,
+        phone=req.phone,
+        specialty=req.specialty
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"success": True, "user": updated}
+
+@app.post("/api/auth/change-password")
+async def change_password(req: ChangePasswordRequest):
+    try:
+        ok = records_store.change_password(req.uid, req.current_password, req.new_password)
+        if not ok:
+            raise HTTPException(status_code=401, detail="Current password is incorrect")
+        return {"success": True, "message": "Password updated successfully"}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -527,14 +560,14 @@ async def get_hospital_analytics(hospital_id: str):
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "service": "medisync-server", "version": "2.5.0"}
-
-# Serve Web Frontend
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    return {"status": "ok", "service": "medisync-server", "version": "2.5.0", "database": "sqlite"}
 
 @app.get("/")
-async def serve_index():
-    index_file = os.path.join(STATIC_DIR, "index.html")
-    if os.path.exists(index_file):
-        return FileResponse(index_file)
-    return {"message": "MediSync Medical Ecosystem API v2.5.0 Active. Layer 1, 2, and 3 active."}
+async def api_root():
+    return {
+        "service": "MediSync Medical Ecosystem API",
+        "version": "2.5.0",
+        "status": "online",
+        "docs": "/docs",
+        "health": "/health"
+    }
