@@ -525,6 +525,10 @@ async def deliver_hospital_report(hospital_id: str, req: HospitalDeliverReportRe
 async def get_hospital_analytics(hospital_id: str):
     return records_store.get_hospital_analytics(hospital_id)
 
+@app.get("/health")
+async def health_check():
+    return {"status": "ok", "service": "medisync-server", "version": "2.5.0"}
+
 # Serve Web Frontend
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
