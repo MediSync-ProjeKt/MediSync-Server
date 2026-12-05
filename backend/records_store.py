@@ -571,6 +571,75 @@ class RecordsStore:
             updated = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
             return self._row_to_doctor(updated)
 
+    def get_doctor_slots(self, doc_id: str, date_str: str) -> Optional[Dict[str, Any]]:
+        doc = self.get_doctor_by_id(doc_id)
+        if not doc:
+            return None
+
+        try:
+            dt = datetime.strptime(date_str.strip(), "%Y-%m-%d")
+            weekday = dt.strftime("%a")
+        except ValueError:
+            raise ValueError("Invalid date format. Expected YYYY-MM-DD")
+
+        if date_str.strip() in (doc.get("off_dates") or []):
+            return {
+                "doctor_id": doc_id,
+                "date": date_str,
+                "available": False,
+                "reason": "Doctor is marked OFF on this date",
+                "slots": []
+            }
+
+        if weekday not in (doc.get("available_days") or []):
+            return {
+                "doctor_id": doc_id,
+                "date": date_str,
+                "available": False,
+                "reason": f"Doctor does not hold clinic on {weekday}",
+                "slots": []
+            }
+
+        # Standard 30-min clinical slots (respecting doctor's configured window when parseable)
+        base_slots = [
+            "09:00 AM", "09:30 AM", "10:00 AM", "10:30 AM",
+            "11:00 AM", "11:30 AM", "02:00 PM", "02:30 PM",
+            "03:00 PM", "03:30 PM", "04:00 PM", "04:30 PM"
+        ]
+        avail_window = doc.get("available_time", "")
+        if "-" in avail_window:
+            try:
+                parts = [p.strip() for p in avail_window.split("-", 1)]
+                start_dt = datetime.strptime(parts[0], "%I:%M %p")
+                end_dt = datetime.strptime(parts[1], "%I:%M %p")
+                filtered = [
+                    s for s in base_slots
+                    if start_dt <= datetime.strptime(s, "%I:%M %p") < end_dt
+                ]
+                if filtered:
+                    base_slots = filtered
+            except Exception:
+                pass
+
+        with self._connect() as conn:
+            booked_rows = conn.execute(
+                "SELECT time FROM appointments WHERE doctor_id = ? AND date = ? AND status != 'Cancelled'",
+                (doc_id, date_str.strip())
+            ).fetchall()
+            booked_times = {r["time"] for r in booked_rows}
+
+        slots = [
+            {"time": s, "available": s not in booked_times, "booked": s in booked_times}
+            for s in base_slots
+        ]
+        return {
+            "doctor_id": doc_id,
+            "date": date_str,
+            "available": any(s["available"] for s in slots),
+            "reason": None if any(s["available"] for s in slots) else "All slots booked for this date",
+            "slots": slots
+        }
+
     # ------------------ Pairing Operations (Layer 2) ------------------
 
     def create_pairing(self, patient_name: str, doctor_id: str, notes: Optional[str] = None) -> Dict[str, Any]:
@@ -712,6 +781,27 @@ class RecordsStore:
     # ------------------ Appointments ------------------
 
     def book_appointment(self, appointment_data: Dict[str, Any]) -> Dict[str, Any]:
+        doc_id = appointment_data.get("doctor_id", "")
+        date_str = appointment_data.get("date", "").strip()
+        time_str = appointment_data.get("time", "").strip()
+
+        # Check doctor availability & slot conflict atomically
+        slot_info = self.get_doctor_slots(doc_id, date_str)
+        if slot_info is not None:
+            if not slot_info["available"] and not slot_info["slots"]:
+                raise ValueError(slot_info.get("reason") or "Doctor is unavailable on this date")
+            matching = [s for s in slot_info["slots"] if s["time"] == time_str]
+            if matching and matching[0]["booked"]:
+                raise ValueError(f"Time slot {time_str} on {date_str} is already booked")
+
+        with self._connect() as conn:
+            conflict = conn.execute(
+                "SELECT id FROM appointments WHERE doctor_id = ? AND date = ? AND time = ? AND status != 'Cancelled'",
+                (doc_id, date_str, time_str)
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"Time slot {time_str} on {date_str} is already booked")
+
         appt_id = f"apt_{uuid.uuid4().hex[:8]}"
         created_at = datetime.now().isoformat()
         status = appointment_data.get("status", "Confirmed")

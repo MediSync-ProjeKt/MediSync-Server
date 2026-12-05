@@ -458,6 +458,16 @@ async def update_doctor_schedule(doc_id: str, req: ScheduleUpdateRequest):
         raise HTTPException(status_code=404, detail="Doctor not found")
     return {"success": True, "message": "Doctor schedule updated successfully", "doctor": updated}
 
+@app.get("/api/doctors/{doc_id}/slots")
+async def get_doctor_slots(doc_id: str, date: str):
+    try:
+        info = records_store.get_doctor_slots(doc_id, date)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not info:
+        raise HTTPException(status_code=404, detail="Doctor not found")
+    return info
+
 @app.post("/api/pairings")
 async def create_pairing(req: PairingRequest):
     try:
@@ -478,19 +488,22 @@ async def book_appointment(req: AppointmentRequest):
     if not doctor:
         raise HTTPException(status_code=404, detail="Selected doctor not found")
     
-    appt = records_store.book_appointment({
-        "patient_name": req.patient_name,
-        "patient_phone": req.patient_phone,
-        "doctor_id": req.doctor_id,
-        "doctor_name": doctor["name"],
-        "doctor_specialty": doctor["specialty"],
-        "hospital": doctor.get("hospital", "MediSync Health"),
-        "hospital_id": req.hospital_id or doctor.get("hospital_id", "hosp_1"),
-        "date": req.date,
-        "time": req.time,
-        "reason": req.reason,
-        "report_token": req.report_token
-    })
+    try:
+        appt = records_store.book_appointment({
+            "patient_name": req.patient_name,
+            "patient_phone": req.patient_phone,
+            "doctor_id": req.doctor_id,
+            "doctor_name": doctor["name"],
+            "doctor_specialty": doctor["specialty"],
+            "hospital": doctor.get("hospital", "MediSync Health"),
+            "hospital_id": req.hospital_id or doctor.get("hospital_id", "hosp_1"),
+            "date": req.date,
+            "time": req.time,
+            "reason": req.reason,
+            "report_token": req.report_token
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     return {"message": "Appointment scheduled successfully", "appointment": appt}
 
 @app.get("/api/appointments")
