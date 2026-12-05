@@ -239,6 +239,14 @@ class RecordsStore:
                     status TEXT DEFAULT 'Confirmed',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS medical_profiles (
+                    uid TEXT PRIMARY KEY,
+                    patient_name TEXT NOT NULL,
+                    metrics_json TEXT DEFAULT '{}',
+                    classifications_json TEXT DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -857,6 +865,79 @@ class RecordsStore:
         with self._connect() as conn:
             cur = conn.execute("UPDATE appointments SET status = ? WHERE id = ?", (new_status, appt_id))
             return cur.rowcount > 0
+
+    # ------------------ Interpreted Patient Medical Profile ------------------
+
+    def get_medical_profile(self, uid: str) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM medical_profiles WHERE uid = ?", (uid,)).fetchone()
+            if not row:
+                return {
+                    "uid": uid,
+                    "patient_name": "",
+                    "metrics": {},
+                    "classifications": {},
+                    "updated_at": None
+                }
+            return {
+                "uid": row["uid"],
+                "patient_name": row["patient_name"],
+                "metrics": json.loads(row["metrics_json"] or "{}"),
+                "classifications": json.loads(row["classifications_json"] or "{}"),
+                "updated_at": row["updated_at"]
+            }
+
+    def upsert_medical_profile(
+        self,
+        uid: str,
+        patient_name: str,
+        report_type: str,
+        parameters: List[Dict[str, Any]],
+        recorded_at: Optional[str] = None
+    ) -> Dict[str, Any]:
+        existing = self.get_medical_profile(uid)
+        metrics: Dict[str, Any] = existing.get("metrics", {})
+        classifications: Dict[str, int] = existing.get("classifications", {})
+
+        if report_type:
+            classifications[report_type] = classifications.get(report_type, 0) + 1
+
+        now_iso = recorded_at or datetime.now().isoformat()
+        date_short = now_iso.split("T")[0]
+
+        for p in parameters:
+            name = (p.get("name") or "").strip()
+            if not name:
+                continue
+            prev = metrics.get(name, {})
+            history = list(prev.get("history", []))
+            history.append({
+                "value": p.get("value", ""),
+                "status": p.get("status", "Normal"),
+                "date": date_short,
+            })
+            # Keep last 20 readings per biomarker
+            history = history[-20:]
+            metrics[name] = {
+                "name": name,
+                "value": p.get("value", ""),
+                "reference_range": p.get("reference_range", "N/A"),
+                "status": p.get("status", "Normal"),
+                "explanation": p.get("explanation", ""),
+                "category": report_type,
+                "updated_at": now_iso,
+                "history": history,
+            }
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO medical_profiles (uid, patient_name, metrics_json, classifications_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (uid, patient_name, json.dumps(metrics), json.dumps(classifications), datetime.now().isoformat())
+            )
+        return self.get_medical_profile(uid)
 
     def generate_qr_code(self, token: str, base_url: str = "http://127.0.0.1:8000") -> bytes:
         qr_url = f"{base_url}/?portal=doctor&token={token}"

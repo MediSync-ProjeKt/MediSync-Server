@@ -93,6 +93,19 @@ class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str
 
+class InterpretedParameterItem(BaseModel):
+    name: str
+    value: str
+    reference_range: Optional[str] = "N/A"
+    status: Optional[str] = "Normal"
+    explanation: Optional[str] = ""
+
+class MedicalProfileUpdateRequest(BaseModel):
+    patient_name: str
+    report_type: str = "Laboratory Pathology"
+    parameters: List[InterpretedParameterItem] = []
+    recorded_at: Optional[str] = None
+
 class DoctorNotesRequest(BaseModel):
     doctor_name: str
     notes: str
@@ -172,6 +185,8 @@ async def register(req: RegisterRequest):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+
+
 @app.put("/api/auth/profile")
 async def update_profile(req: ProfileUpdateRequest):
     updated = records_store.update_user_profile(
@@ -193,6 +208,21 @@ async def change_password(req: ChangePasswordRequest):
         return {"success": True, "message": "Password updated successfully"}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@app.get("/api/patients/{uid}/medical-profile")
+async def get_patient_medical_profile(uid: str):
+    return records_store.get_medical_profile(uid)
+
+@app.post("/api/patients/{uid}/medical-profile")
+async def sync_patient_medical_profile(uid: str, req: MedicalProfileUpdateRequest):
+    profile = records_store.upsert_medical_profile(
+        uid=uid,
+        patient_name=req.patient_name,
+        report_type=req.report_type,
+        parameters=[p.model_dump() for p in req.parameters],
+        recorded_at=req.recorded_at
+    )
+    return {"success": True, "profile": profile}
 
 # ----------------- Layer 1: Personal AI Health Assistant & Vault -----------------
 
@@ -464,6 +494,8 @@ async def get_doctor_slots(doc_id: str, date: str):
         info = records_store.get_doctor_slots(doc_id, date)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
     if not info:
         raise HTTPException(status_code=404, detail="Doctor not found")
     return info
