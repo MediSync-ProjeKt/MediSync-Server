@@ -667,55 +667,56 @@ class RecordsStore:
             return self._row_to_doctor(updated)
 
     def get_doctor_slots(self, doc_id: str, date_str: str) -> Optional[Dict[str, Any]]:
-        doc = self.get_doctor_by_id(doc_id)
-        if not doc:
-            return None
-
         try:
             dt = datetime.strptime(date_str.strip(), "%Y-%m-%d")
             weekday = dt.strftime("%a")
         except ValueError:
             raise ValueError("Invalid date format. Expected YYYY-MM-DD")
 
-        if date_str.strip() in (doc.get("off_dates") or []):
-            return {
-                "doctor_id": doc_id,
-                "date": date_str,
-                "available": False,
-                "reason": "Doctor is marked OFF on this date",
-                "slots": []
-            }
-
-        if weekday not in (doc.get("available_days") or []):
-            return {
-                "doctor_id": doc_id,
-                "date": date_str,
-                "available": False,
-                "reason": f"Doctor does not hold clinic on {weekday}",
-                "slots": []
-            }
-
-        base_slots = [
-            "09:00 AM", "09:30 AM", "10:00 AM", "10:30 AM",
-            "11:00 AM", "11:30 AM", "02:00 PM", "02:30 PM",
-            "03:00 PM", "03:30 PM", "04:00 PM", "04:30 PM"
-        ]
-        avail_window = doc.get("available_time", "")
-        if "-" in avail_window:
-            try:
-                parts = [p.strip() for p in avail_window.split("-", 1)]
-                start_dt = datetime.strptime(parts[0], "%I:%M %p")
-                end_dt = datetime.strptime(parts[1], "%I:%M %p")
-                filtered = [
-                    s for s in base_slots
-                    if start_dt <= datetime.strptime(s, "%I:%M %p") < end_dt
-                ]
-                if filtered:
-                    base_slots = filtered
-            except Exception:
-                pass
-
         with self._connect() as conn:
+            doc_row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
+            if not doc_row:
+                return None
+            doc = self._row_to_doctor(doc_row)
+
+            if date_str.strip() in (doc.get("off_dates") or []):
+                return {
+                    "doctor_id": doc_id,
+                    "date": date_str,
+                    "available": False,
+                    "reason": "Doctor is marked OFF on this date",
+                    "slots": []
+                }
+
+            if weekday not in (doc.get("available_days") or []):
+                return {
+                    "doctor_id": doc_id,
+                    "date": date_str,
+                    "available": False,
+                    "reason": f"Doctor does not hold clinic on {weekday}",
+                    "slots": []
+                }
+
+            base_slots = [
+                "09:00 AM", "09:30 AM", "10:00 AM", "10:30 AM",
+                "11:00 AM", "11:30 AM", "02:00 PM", "02:30 PM",
+                "03:00 PM", "03:30 PM", "04:00 PM", "04:30 PM"
+            ]
+            avail_window = doc.get("available_time", "")
+            if "-" in avail_window:
+                try:
+                    parts = [p.strip() for p in avail_window.split("-", 1)]
+                    start_dt = datetime.strptime(parts[0], "%I:%M %p")
+                    end_dt = datetime.strptime(parts[1], "%I:%M %p")
+                    filtered = [
+                        s for s in base_slots
+                        if start_dt <= datetime.strptime(s, "%I:%M %p") < end_dt
+                    ]
+                    if filtered:
+                        base_slots = filtered
+                except Exception:
+                    pass
+
             booked_rows = conn.execute(
                 "SELECT time FROM appointments WHERE doctor_id = ? AND date = ? AND status != 'Cancelled'",
                 (doc_id, date_str.strip())
@@ -890,21 +891,11 @@ class RecordsStore:
         date_str = appointment_data.get("date", "").strip()
         time_str = appointment_data.get("time", "").strip()
 
-        slot_info = self.get_doctor_slots(doc_id, date_str)
-        if slot_info is not None:
-            if not slot_info["available"] and not slot_info["slots"]:
-                raise ValueError(slot_info.get("reason") or "Doctor is unavailable on this date")
-            matching = [s for s in slot_info["slots"] if s["time"] == time_str]
-            if matching and matching[0]["booked"]:
-                raise ValueError(f"Time slot {time_str} on {date_str} is already booked")
-
-        with self._connect() as conn:
-            conflict = conn.execute(
-                "SELECT id FROM appointments WHERE doctor_id = ? AND date = ? AND time = ? AND status != 'Cancelled'",
-                (doc_id, date_str, time_str)
-            ).fetchone()
-            if conflict:
-                raise ValueError(f"Time slot {time_str} on {date_str} is already booked")
+        try:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            weekday = dt.strftime("%a")
+        except ValueError:
+            raise ValueError("Invalid date format. Expected YYYY-MM-DD")
 
         appt_id = f"apt_{uuid.uuid4().hex[:8]}"
         created_at = datetime.now().isoformat()
@@ -914,6 +905,21 @@ class RecordsStore:
         appointment_data["status"] = status
 
         with self._connect() as conn:
+            doc_row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
+            if doc_row:
+                doc = self._row_to_doctor(doc_row)
+                if date_str in (doc.get("off_dates") or []):
+                    raise ValueError("Doctor is marked OFF on this date")
+                if weekday not in (doc.get("available_days") or []):
+                    raise ValueError(f"Doctor does not hold clinic on {weekday}")
+
+            conflict = conn.execute(
+                "SELECT id FROM appointments WHERE doctor_id = ? AND date = ? AND time = ? AND status != 'Cancelled'",
+                (doc_id, date_str, time_str)
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"Time slot {time_str} on {date_str} is already booked")
+
             try:
                 conn.execute(
                     """
