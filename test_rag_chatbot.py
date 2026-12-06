@@ -405,6 +405,53 @@ Remarks: Sample collected fasting."""
     assert on_device_res["report_token"] is None
     print("  ✓ Verified clean on-device context extraction without exposing bracketed prompt or tokens")
 
+    # 9. Verify Strict Grounding for Actual Appointment Times & Live Doctor Slots
+    print("\n--- STAGE 9: Testing Exact Appointment Time & Live Slot Grounding ---")
+    doc1 = records_store.get_doctor_by_id("doc_1")
+    records_store.book_appointment({
+        "patient_name": "Alice TimeTest",
+        "patient_phone": "555-1001",
+        "doctor_id": "doc_1",
+        "doctor_name": doc1["name"],
+        "doctor_specialty": doc1["specialty"],
+        "hospital": doc1["hospital"],
+        "date": "2026-12-09",
+        "time": "02:30 PM",
+        "reason": "Cardiac check",
+    })
+    records_store.book_appointment({
+        "patient_name": "Bob TimeTest",
+        "patient_phone": "555-1002",
+        "doctor_id": "doc_1",
+        "doctor_name": doc1["name"],
+        "doctor_specialty": doc1["specialty"],
+        "hospital": doc1["hospital"],
+        "date": "2026-12-09",
+        "time": "11:00 AM",
+        "reason": "BP follow-up",
+    })
+
+    alice_res = rag_chatbot.chat("What time is my appointment?", patient_name="Alice TimeTest")
+    assert "02:30 PM" in alice_res["reply"] and "2026-12-09" in alice_res["reply"], alice_res["reply"]
+    assert "11:00 AM" not in alice_res["reply"], f"Must not leak other patient's appointment: {alice_res['reply']}"
+
+    none_res = rag_chatbot.chat("When is my appointment?", patient_name="Patient Without Bookings")
+    assert "no active scheduled appointments" in none_res["reply"].lower(), none_res["reply"]
+    assert "02:30 PM" not in none_res["reply"] and "11:00 AM" not in none_res["reply"]
+
+    slots_res = rag_chatbot.chat("What appointment times are available for Dr. Sarah Jenkins on 2026-12-09?")
+    assert "2026-12-09" in slots_res["reply"] and "09:00 AM" in slots_res["reply"], slots_res["reply"]
+    assert "02:30 PM" not in slots_res["reply"] and "11:00 AM" not in slots_res["reply"], f"Booked slots must not appear as open: {slots_res['reply']}"
+
+    # Verify tool executor get_doctor_slots + get_appointments scoping & Gemini server-date context
+    temp_state = {"active_report": None, "patient_name": "Alice TimeTest", "tools_used": [], "agent_steps": []}
+    appts_scoped = agent._execute_tool("get_appointments", {}, default_report_id=None, state=temp_state) if False else rag_chatbot._execute_tool("get_appointments", {}, default_report_id=None, state=temp_state)
+    assert appts_scoped["active_count"] == 1 and appts_scoped["appointments"][0]["time"] == "02:30 PM"
+    live_slots = rag_chatbot._execute_tool("get_doctor_slots", {"doctor_id": "doc_1", "date": "2026-12-09"}, default_report_id=None, state=temp_state)
+    assert "02:30 PM" in live_slots["booked_times"] and "02:30 PM" not in live_slots["available_times"]
+    assert "09:00 AM" in live_slots["available_times"]
+    print("  ✓ Verified exact patient appointment timing isolation & real-time slot tool grounding")
+
     print("\n" + "=" * 65)
     print("🎉 ALL AGENTIC RAG CHATBOT TESTS PASSED (100% SUCCESS)")
     print("=" * 65)

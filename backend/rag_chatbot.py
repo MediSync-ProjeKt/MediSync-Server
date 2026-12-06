@@ -1,6 +1,7 @@
 import os
 import json
 import re
+from datetime import datetime, timedelta
 import httpx
 from typing import Dict, Any, List, Optional, Tuple
 from .records_store import records_store
@@ -20,10 +21,15 @@ STRICT GROUNDING & RESPONSE RULES:
 2. STRICTLY GROUNDED IN REPORT & KB ONLY: Cite exact observed numbers, units, printed reference ranges, dates, and remarks directly from the patient's report via tools, and pair them with verified physiological context from `search_medical_knowledge_base`.
 3. NO GUESSING WHEN MISSING: Never fabricate values, trends, or reference intervals. If a specific test or detail is not in the report, or if the uploaded document contains no readable values/text, explicitly tell the user it was not found in their report.
 4. ZERO DISEASE DIAGNOSIS: You MUST NOT diagnose illnesses or conclude diseases (never state "You have anemia", "You have hypothyroidism", "You have diabetes", "You have kidney disease", or "You have liver failure"). Keep explanations educational and advise discussing findings with a physician.
+5. APPOINTMENT TIMING GROUNDING (CRITICAL):
+   - Use the `[Current Server Date: ...]` provided in context to resolve "today", "tomorrow", or weekdays accurately.
+   - When the user asks about **their appointment / scheduled time** ("when is my appointment?", "what time is my appointment?"), ALWAYS call `get_appointments` first (filtering by the patient's name if known). Quote ONLY the exact `doctor_name`, `date`, `time`, `hospital`, and `status` returned by `get_appointments`. Do NOT quote a doctor's general clinic hours (`available_time`) as the patient's booked appointment time, and do NOT treat `'Cancelled'` appointments as active unless specifically asked.
+   - When the user asks about **open appointment times / available slots** for a doctor on a date, ALWAYS call `get_hospital_doctors` (to get `doctor_id`) and `get_doctor_slots(doctor_id, date)` BEFORE answering. ONLY list exact times present in `available_times` (`booked == False`). Never invent times outside `available_times` (such as lunch breaks or already booked slots). If `available` is `false`, state the exact `reason`.
 
 AGENTIC TOOL WORKFLOW:
 - Always call `get_report_details` (or `search_report_content`) before answering any question about the patient's report. If no active report is pinned, call `list_patient_reports`.
 - Call `search_medical_knowledge_base` whenever explaining biomarker meanings, reference ranges, or pre-analytical factors.
+- When the patient asks about existing appointments or appointment timings, call `get_appointments` and/or `get_doctor_slots` as appropriate.
 - When the patient asks about doctors, specialists, or booking, call `get_hospital_doctors` and `select_recommended_doctor` to show the specialist booking card. Only call `book_appointment` if the patient explicitly requests booking and provides their name, phone, doctor, date, and time.
 """
 
@@ -115,14 +121,35 @@ AGENT_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         }
     },
     {
+        "name": "get_doctor_slots",
+        "description": (
+            "Retrieves real-time open vs already-booked 30-minute appointment time slots for a specific doctor on a given date "
+            "(YYYY-MM-DD), accounting for doctor clinic days, clinic hours, marked off-dates, and existing appointments."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "doctor_id": {
+                    "type": "STRING",
+                    "description": "Doctor ID (e.g., doc_1, doc_2, doc_3, doc_4)."
+                },
+                "date": {
+                    "type": "STRING",
+                    "description": "Date in YYYY-MM-DD format. Defaults to current server date if omitted."
+                }
+            },
+            "required": ["doctor_id", "date"]
+        }
+    },
+    {
         "name": "get_appointments",
-        "description": "Retrieves existing scheduled patient appointments in MediSync.",
+        "description": "Retrieves actual booked patient appointments (exact date, time, doctor, hospital, status) in MediSync.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "patient_name": {
                     "type": "STRING",
-                    "description": "Optional patient name filter."
+                    "description": "Patient name filter (recommended when checking a specific patient's scheduled appointment)."
                 },
                 "doctor_id": {
                     "type": "STRING",
@@ -483,15 +510,57 @@ class RAGChatbotService:
                 if filtered:
                     doctors = filtered
             state["agent_steps"].append(f"👨‍⚕️ Retrieved hospital specialists ({len(doctors)} listed)")
-            return {"doctors": doctors}
+            return {
+                "current_date": datetime.now().strftime("%Y-%m-%d (%A)"),
+                "doctors": doctors
+            }
+
+        elif tool_name == "get_doctor_slots":
+            doc_id = (args.get("doctor_id") or "").strip()
+            date_str = (args.get("date") or datetime.now().strftime("%Y-%m-%d")).strip()
+            try:
+                slot_info = records_store.get_doctor_slots(doc_id, date_str)
+            except ValueError as e:
+                return {"error": str(e), "doctor_id": doc_id, "date": date_str}
+            if not slot_info:
+                return {"error": f"Doctor ID '{doc_id}' not found."}
+            slots = slot_info.get("slots", [])
+            available_times = [s["time"] for s in slots if not s.get("booked")]
+            booked_times = [s["time"] for s in slots if s.get("booked")]
+            state["agent_steps"].append(
+                f"🕒 Checked live slots for {doc_id} on {date_str} ({len(available_times)} open)"
+            )
+            return {
+                "doctor_id": doc_id,
+                "date": date_str,
+                "available": slot_info.get("available", False),
+                "reason": slot_info.get("reason"),
+                "available_times": available_times,
+                "booked_times": booked_times,
+                "slots": slots,
+            }
 
         elif tool_name == "get_appointments":
+            arg_patient = (args.get("patient_name") or "").strip()
+            state_patient = (state.get("patient_name") or "").strip()
+            if state_patient in ("Anonymous Patient", "On-Device Patient"):
+                state_patient = ""
+            effective_patient = arg_patient or state_patient or None
+
             appts = records_store.list_appointments(
                 doctor_id=args.get("doctor_id"),
-                patient_name=args.get("patient_name")
+                patient_name=effective_patient
             )
-            state["agent_steps"].append(f"📅 Checked scheduled appointments ({len(appts)} found)")
-            return {"count": len(appts), "appointments": appts}
+            active_appts = [a for a in appts if a.get("status") != "Cancelled"]
+            cancelled_appts = [a for a in appts if a.get("status") == "Cancelled"]
+            state["agent_steps"].append(f"📅 Checked scheduled appointments ({len(active_appts)} active, {len(cancelled_appts)} cancelled)")
+            return {
+                "current_date": datetime.now().strftime("%Y-%m-%d (%A)"),
+                "patient_filter": effective_patient,
+                "active_count": len(active_appts),
+                "appointments": active_appts,
+                "cancelled_appointments": cancelled_appts,
+            }
 
         elif tool_name == "select_recommended_doctor":
             doc_id = args.get("doctor_id", "")
@@ -578,17 +647,26 @@ class RAGChatbotService:
                 if content_text:
                     contents.append({"role": role, "parts": [{"text": content_text}]})
 
-        # Add active context hint so Gemini immediately knows which report/context is loaded in UI
+        # Add active context hint + server date & logged-in patient name for exact appointment grounding
+        today_str = datetime.now().strftime("%Y-%m-%d (%A)")
+        patient_ctx = (state.get("patient_name") or "").strip()
+        patient_note = f" | Active Patient: '{patient_ctx}'" if patient_ctx and patient_ctx not in ("Anonymous Patient", "On-Device Patient") else ""
+        date_ctx = f"\n[Current Server Date: {today_str}{patient_note}]"
+
         context_hint = ""
         active_rep = self._resolve_report(report_id, state=state)
         if active_rep:
             state["active_report"] = active_rep
+            rep_patient = (active_rep.get("patient_name") or "").strip()
+            if not patient_note and rep_patient and rep_patient not in ("Anonymous Patient", "On-Device Patient"):
+                date_ctx = f"\n[Current Server Date: {today_str} | Active Patient: '{rep_patient}']"
             context_hint = (
+                f"{date_ctx}"
                 f"\n[Active Report ID for tool lookup: '{active_rep.get('id')}'. "
                 f"Do not mention internal IDs or tokens in your reply.]"
             )
         else:
-            context_hint = "\n[No specific report is pinned; call list_patient_reports to check uploaded reports.]"
+            context_hint = f"{date_ctx}\n[No specific report is pinned; call list_patient_reports to check uploaded reports.]"
 
         contents.append({
             "role": "user",
@@ -732,7 +810,18 @@ class RAGChatbotService:
 
         # Step 4: Determine intents
         is_asking_list_reports = any(p in lower_msg for p in ["other report", "all report", "my reports", "which report", "list report"])
-        is_asking_my_appts = any(p in lower_msg for p in ["my appointment", "when is my", "scheduled appointment", "upcoming appointment", "check my appointment"])
+        is_asking_my_appts = any(
+            p in lower_msg
+            for p in ["my appointment", "when is my", "scheduled appointment", "upcoming appointment", "check my appointment"]
+        )
+        is_asking_slots = (not is_asking_my_appts) and any(
+            p in lower_msg
+            for p in [
+                "available time", "available slot", "open slot", "free slot",
+                "appointment times", "appointment slots", "times are available", "slots are available",
+                "what times", "slots for", "free on", "available on", "when is dr", "what time is dr",
+            ]
+        )
         is_asking_appointment = any(w in lower_msg for w in ["appointment", "book", "schedule", "doctor", "physician", "consult", "see someone", "who should i see", "specialist"])
         is_asking_questions_for_doc = any(p in lower_msg for p in ["question", "ask my doctor", "ask the doctor", "what should i ask"])
         is_asking_doctor_notes = (
@@ -774,20 +863,61 @@ class RAGChatbotService:
             else:
                 parts.append("No medical reports are currently uploaded. Please upload a report in the **Upload & Analyze Report** tab first.")
 
-        # Case B: Checking existing appointments
+        # Case B: Checking existing appointments (strictly scoped to active patient when known)
         if is_asking_my_appts:
-            patient_filter = report_data.get("patient_name") if report_data else None
-            appt_res = self._execute_tool("get_appointments", {"patient_name": patient_filter} if patient_filter else {}, default_report_id=report_id, state=state)
+            patient_filter = (state.get("patient_name") or "").strip()
+            if not patient_filter and report_data:
+                cand_name = (report_data.get("patient_name") or "").strip()
+                if cand_name not in ("Anonymous Patient", "On-Device Patient"):
+                    patient_filter = cand_name
+            appt_res = self._execute_tool(
+                "get_appointments",
+                {"patient_name": patient_filter} if patient_filter else {},
+                default_report_id=report_id,
+                state=state
+            )
             appts = appt_res.get("appointments", [])
-            if not appts and patient_filter:
-                appt_res = self._execute_tool("get_appointments", {}, default_report_id=report_id, state=state)
-                appts = appt_res.get("appointments", [])
             if appts:
                 parts.append("**Your Scheduled Appointments:**")
                 for a in appts[:5]:
-                    parts.append(f"- **{a.get('doctor_name')}** ({a.get('doctor_specialty')}) — 📅 **{a.get('date')}** at **{a.get('time')}** | Status: *{a.get('status')}*")
+                    parts.append(f"- **{a.get('doctor_name')}** ({a.get('doctor_specialty')}) — 📅 **{a.get('date')}** at **{a.get('time')}** ({a.get('hospital')}) | Status: *{a.get('status')}*")
             else:
-                parts.append("You currently have no scheduled appointments on file.")
+                parts.append("You currently have no active scheduled appointments on file.")
+
+        # Case B2: Checking live available doctor slots for a date
+        if is_asking_slots:
+            doc_for_slots = recommended_doc
+            if not doc_for_slots:
+                docs = records_store.get_doctors()
+                for d in docs:
+                    if d["name"].lower() in lower_msg or d["name"].lower().split()[-1] in lower_msg:
+                        doc_for_slots = d
+                        break
+                if not doc_for_slots and docs:
+                    doc_for_slots = docs[0]
+            date_match = re.search(r'\b(\d{4}-\d{2}-\d{2})\b', user_message)
+            if date_match:
+                target_date = date_match.group(1)
+            elif "tomorrow" in lower_msg:
+                target_date = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+            else:
+                target_date = datetime.now().strftime("%Y-%m-%d")
+
+            if doc_for_slots:
+                slot_res = self._execute_tool(
+                    "get_doctor_slots",
+                    {"doctor_id": doc_for_slots["id"], "date": target_date},
+                    default_report_id=report_id,
+                    state=state
+                )
+                if slot_res.get("available_times"):
+                    parts.append(
+                        f"**Available slots for {doc_for_slots['name']} on {target_date}:**\n"
+                        f"{', '.join(slot_res['available_times'])}"
+                    )
+                else:
+                    reason = slot_res.get("reason") or "No open appointment slots are available on this date."
+                    parts.append(f"**{doc_for_slots['name']}** on **{target_date}**: {reason}")
 
         # Case C: Report summary or specific parameter inquiries
         if report_data:
@@ -904,8 +1034,8 @@ class RAGChatbotService:
                     "Please upload and analyze a medical report first so I can answer questions directly from your results."
                 )
 
-        # Case D: Doctor recommendation & appointment guidance (only when requested)
-        if is_asking_appointment:
+        # Case D: Doctor recommendation & appointment guidance (only when requested, not when just checking existing booking)
+        if is_asking_appointment and not is_asking_my_appts and not is_asking_slots:
             if recommended_doc:
                 parts.append(
                     f"I recommend scheduling a consultation with **{recommended_doc['name']}** "
@@ -932,7 +1062,8 @@ class RAGChatbotService:
         self,
         message: str,
         report_id: Optional[str] = None,
-        history: Optional[List[Dict[str, str]]] = None
+        history: Optional[List[Dict[str, str]]] = None,
+        patient_name: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Synchronous deterministic RAG agent execution (ideal for offline unit tests and zero-key mode).
@@ -941,6 +1072,7 @@ class RAGChatbotService:
         state: Dict[str, Any] = {
             "active_report": None,
             "on_device_report": on_device_rep,
+            "patient_name": patient_name,
             "doctor_recommendation": None,
             "booked_appointment": None,
             "parameters_cited": [],
@@ -976,7 +1108,8 @@ class RAGChatbotService:
         self,
         user_message: str,
         report_id: Optional[str] = None,
-        chat_history: Optional[List[Dict[str, str]]] = None
+        chat_history: Optional[List[Dict[str, str]]] = None,
+        patient_name: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Primary Async Agentic RAG entrypoint:
@@ -987,6 +1120,7 @@ class RAGChatbotService:
         state: Dict[str, Any] = {
             "active_report": None,
             "on_device_report": on_device_rep,
+            "patient_name": patient_name,
             "doctor_recommendation": None,
             "booked_appointment": None,
             "parameters_cited": [],

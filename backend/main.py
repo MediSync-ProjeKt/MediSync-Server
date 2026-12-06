@@ -156,6 +156,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     report_id: Optional[str] = None
+    patient_name: Optional[str] = None
     history: Optional[List[ChatMessage]] = None
     bot_trap: Optional[str] = None  # Anti-Bot Honeypot
 
@@ -237,7 +238,8 @@ async def chat_with_rag(req: ChatRequest):
     result = await rag_chatbot.answer_chat(
         user_message=req.message,
         report_id=req.report_id,
-        chat_history=history_dicts
+        chat_history=history_dicts,
+        patient_name=req.patient_name
     )
     return result
 
