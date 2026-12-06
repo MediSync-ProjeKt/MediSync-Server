@@ -63,7 +63,8 @@ class MedGemmaConnector:
                     gemini_key=gemini_key,
                     file_bytes=file_bytes,
                     mime_type=mime_type,
-                    is_image=is_image
+                    is_image=is_image,
+                    filename=filename,
                 )
                 if gemini_res:
                     return self._enrich_analysis_payload(gemini_res, detected_parameters, rag_context, metadata, filename, "Gemini-2.5-Flash")
@@ -121,10 +122,11 @@ Return a valid JSON object matching the MediSync clinical analysis format. Never
         gemini_key: str = "",
         file_bytes: Optional[bytes] = None,
         mime_type: str = "",
-        is_image: bool = False
+        is_image: bool = False,
+        filename: str = ""
     ) -> Optional[Dict[str, Any]]:
         """
-        Calls Gemini API with RAG-grounded system instructions (supports text, PDF text, and images).
+        Calls Gemini API with RAG-grounded system instructions (supports text, PDFs, and images).
         """
         import base64
         from .gemini_analyzer import GEMINI_API_URL, GEMINI_FALLBACK_URL, SYSTEM_INSTRUCTION
@@ -135,10 +137,21 @@ Return a valid JSON object matching the MediSync clinical analysis format. Never
 
         parts = []
         if is_image and file_bytes:
+            effective_mime = (mime_type or "").strip()
+            if not effective_mime or effective_mime == "application/octet-stream":
+                lower_fn = filename.lower()
+                if lower_fn.endswith(".pdf"):
+                    effective_mime = "application/pdf"
+                elif lower_fn.endswith(".png"):
+                    effective_mime = "image/png"
+                elif lower_fn.endswith(".webp"):
+                    effective_mime = "image/webp"
+                else:
+                    effective_mime = "image/jpeg"
             b64_data = base64.b64encode(file_bytes).decode("utf-8")
             parts.append({
                 "inlineData": {
-                    "mimeType": mime_type if mime_type else "image/jpeg",
+                    "mimeType": effective_mime,
                     "data": b64_data
                 }
             })
@@ -346,6 +359,18 @@ Analyze according to system directives:
                 }
                 for p in parameters
             ]
+
+        for p in model_output["parameters"]:
+            if isinstance(p, dict):
+                raw_status = str(p.get("status", "Normal")).lower()
+                if "high" in raw_status or "elevated" in raw_status:
+                    p["status"] = "High"
+                elif "low" in raw_status or "decreased" in raw_status:
+                    p["status"] = "Low"
+                elif "border" in raw_status:
+                    p["status"] = "Borderline"
+                else:
+                    p["status"] = "Normal"
 
         # Ensure mandatory disclaimer is present
         model_output["disclaimer"] = (

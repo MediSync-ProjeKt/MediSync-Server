@@ -36,19 +36,23 @@ class DocumentExtractor:
             return {
                 "success": True,
                 "document_type": "pdf",
+                "mime_type": "application/pdf",
                 "page_count": len(reader.pages),
                 "full_text": full_text,
                 "structured_lines": structured_lines,
-                "detected_table_rows": table_rows
+                "detected_table_rows": table_rows,
+                "needs_multimodal": len(full_text.strip()) < 25,
             }
         except Exception as e:
             return {
                 "success": False,
                 "document_type": "pdf",
+                "mime_type": "application/pdf",
                 "error": str(e),
                 "full_text": "",
                 "structured_lines": [],
-                "detected_table_rows": []
+                "detected_table_rows": [],
+                "needs_multimodal": True,
             }
 
     @staticmethod
@@ -115,7 +119,8 @@ class DocumentExtractor:
             "file_size_bytes": len(file_bytes),
             "full_text": f"Scanned Visual Laboratory Document: {filename}",
             "structured_lines": [f"Laboratory Image Document: {filename}"],
-            "detected_table_rows": []
+            "detected_table_rows": [],
+            "needs_multimodal": True,
         }
 
 document_extractor = DocumentExtractor()
