@@ -2,7 +2,7 @@ import json
 import os
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import datetime, date, timedelta
 from typing import Dict, Any, List, Optional
 import qrcode
 import io
@@ -44,58 +44,79 @@ DEFAULT_HOSPITALS = [
     }
 ]
 
+
 DEFAULT_DOCTORS = [
     {
         "id": "doc_1",
         "name": "Dr. Sarah Jenkins",
         "specialty": "Cardiology",
+        "subspecialty": "Interventional Cardiology",
+        "doctor_type": "specialist",
         "qualification": "MD, FACC",
+        "experience_years": 12,
         "hospital": "MediSync Metro Health City",
         "hospital_id": "hosp_1",
         "available_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
         "available_time": "09:00 AM - 04:00 PM",
         "off_dates": [],
         "avatar": "👩‍⚕️",
-        "email": "sjenkins@metrohealthcity.org"
+        "email": "sjenkins@metrohealthcity.org",
+        "consultation_fee_inr": 500,
+        "is_verified": False
     },
     {
         "id": "doc_2",
         "name": "Dr. Rajiv Mehta",
         "specialty": "Endocrinology & Diabetology",
+        "subspecialty": "Diabetes and Thyroid Disorders",
+        "doctor_type": "specialist",
         "qualification": "MD, DM (Endo)",
+        "experience_years": 10,
         "hospital": "MediSync Metro Health City",
         "hospital_id": "hosp_1",
         "available_days": ["Mon", "Wed", "Fri", "Sat"],
         "available_time": "10:00 AM - 05:00 PM",
         "off_dates": [],
         "avatar": "👨‍⚕️",
-        "email": "rmehta@metrohealthcity.org"
+        "email": "rmehta@metrohealthcity.org",
+        "consultation_fee_inr": 500,
+        "is_verified": False
     },
     {
         "id": "doc_3",
         "name": "Dr. Elena Rostova",
         "specialty": "General Internal Medicine",
+        "subspecialty": "Primary Care and Adult Medicine",
+        "doctor_type": "general",
         "qualification": "MBBS, MD",
+        "experience_years": 8,
         "hospital": "MediSync Metro Health City",
         "hospital_id": "hosp_1",
         "available_days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
         "available_time": "08:30 AM - 03:30 PM",
         "off_dates": [],
         "avatar": "👩‍⚕️",
-        "email": "erostova@metrohealthcity.org"
+        "email": "erostova@metrohealthcity.org",
+        "consultation_fee_inr": 400,
+        "is_verified": False
     },
     {
         "id": "doc_4",
         "name": "Dr. Marcus Chen",
         "specialty": "Pulmonology & Respiratory Care",
+        "subspecialty": "Asthma and COPD",
+        "doctor_type": "specialist",
         "qualification": "MD, FCCP",
+        "experience_years": 11,
         "hospital": "MediSync Metro Health City",
         "hospital_id": "hosp_1",
         "available_days": ["Tue", "Thu", "Sat"],
         "available_time": "11:00 AM - 06:00 PM",
         "off_dates": [],
         "avatar": "👨‍⚕️",
-        "email": "mchen@metrohealthcity.org"
+        "email": "mchen@metrohealthcity.org",
+        "consultation_fee_inr": 500,
+        "is_verified": False
     }
 ]
 
@@ -205,6 +226,7 @@ class RecordsStore:
                 CREATE TABLE IF NOT EXISTS pairings (
                     id TEXT PRIMARY KEY,
                     patient_name TEXT NOT NULL,
+                    patient_uid TEXT,
                     doctor_id TEXT NOT NULL,
                     doctor_name TEXT NOT NULL,
                     specialty TEXT DEFAULT '',
@@ -228,6 +250,7 @@ class RecordsStore:
                     id TEXT PRIMARY KEY,
                     patient_name TEXT NOT NULL,
                     patient_phone TEXT DEFAULT '',
+                    patient_uid TEXT,
                     doctor_id TEXT NOT NULL,
                     doctor_name TEXT DEFAULT '',
                     doctor_specialty TEXT DEFAULT '',
@@ -239,8 +262,43 @@ class RecordsStore:
                     status TEXT DEFAULT 'Confirmed',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS doctor_blocked_slots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    doctor_id TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    time TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(doctor_id, date, time),
+                    FOREIGN KEY(doctor_id) REFERENCES doctors(id)
+                );
                 """
             )
+
+            pairing_columns = {row[1] for row in conn.execute("PRAGMA table_info(pairings)").fetchall()}
+            if "patient_uid" not in pairing_columns:
+                conn.execute("ALTER TABLE pairings ADD COLUMN patient_uid TEXT")
+            conn.execute("""UPDATE pairings SET patient_uid = (
+                SELECT uid FROM users WHERE LOWER(users.name) = LOWER(pairings.patient_name) AND users.role = 'patient' LIMIT 1
+            ) WHERE patient_uid IS NULL""")
+
+            # Additive migration for linking existing and future appointments to patient accounts.
+            appointment_columns = {row[1] for row in conn.execute("PRAGMA table_info(appointments)").fetchall()}
+            if "patient_uid" not in appointment_columns:
+                conn.execute("ALTER TABLE appointments ADD COLUMN patient_uid TEXT")
+            conn.execute("""UPDATE appointments SET patient_uid = (
+                SELECT uid FROM users WHERE LOWER(users.name) = LOWER(appointments.patient_name) AND users.role = 'patient' LIMIT 1
+            ) WHERE patient_uid IS NULL""")
+
+            # Prevent concurrent active bookings for the same doctor/date/time.
+            # Existing duplicate records are preserved; index is created only when safe.
+            duplicate_slots = conn.execute("""SELECT 1 FROM appointments
+                WHERE LOWER(status) NOT IN ('cancelled', 'canceled', 'rejected')
+                GROUP BY doctor_id, date, time HAVING COUNT(*) > 1 LIMIT 1""").fetchone()
+            if not duplicate_slots:
+                conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_active_doctor_appointment_slot
+                    ON appointments(doctor_id, date, time)
+                    WHERE LOWER(status) NOT IN ('cancelled', 'canceled', 'rejected')""")
 
             # Seed defaults only if tables are empty
             if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
@@ -368,6 +426,16 @@ class RecordsStore:
 
     # ------------------ Auth & User Operations ------------------
 
+    def get_user_by_uid(self, uid: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE uid = ?", (uid,)).fetchone()
+            return self._row_to_user(row) if row else None
+
+    def get_appointment_by_id(self, appt_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM appointments WHERE id = ?", (appt_id,)).fetchone()
+            return dict(row) if row else None
+
     def authenticate_user(self, email: str, password: str, role: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             if role:
@@ -441,6 +509,11 @@ class RecordsStore:
                 "UPDATE users SET name = ?, phone = ?, specialty = ? WHERE uid = ?",
                 (new_name, new_phone, new_spec, uid)
             )
+            if row["role"] == "doctor" and row["doctor_id"]:
+                conn.execute(
+                    "UPDATE doctors SET name = ?, specialty = ?, email = ? WHERE id = ?",
+                    (new_name, new_spec or "General Medicine", row["email"], row["doctor_id"])
+                )
             updated = conn.execute("SELECT * FROM users WHERE uid = ?", (uid,)).fetchone()
             return self._row_to_user(updated)
 
@@ -477,6 +550,9 @@ class RecordsStore:
                 (patient_name.lower(), hospital_id)
             ).fetchone()
             if existing:
+                if patient_uid and not existing["patient_uid"]:
+                    conn.execute("UPDATE pairings SET patient_uid = ? WHERE id = ?", (patient_uid, existing["id"]))
+                    existing = conn.execute("SELECT * FROM pairings WHERE id = ?", (existing["id"],)).fetchone()
                 return dict(existing)
 
             pairing = {
@@ -546,6 +622,58 @@ class RecordsStore:
             rows = conn.execute("SELECT * FROM doctors").fetchall()
             return [self._row_to_doctor(r) for r in rows]
 
+    def add_directory_doctors(self, profiles: List[Dict[str, Any]]) -> int:
+        """Add missing directory doctors to the operational doctors table.
+
+        Existing doctor records are never overwritten.
+        """
+        inserted = 0
+
+        with self._connect() as conn:
+            for profile in profiles:
+                doctor_id = str(profile.get("id") or "").strip()
+                name = str(profile.get("name") or "").strip()
+                specialty = str(profile.get("specialty") or "").strip()
+
+                if not doctor_id or not name or not specialty:
+                    continue
+
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO doctors (
+                        id,
+                        name,
+                        specialty,
+                        qualification,
+                        hospital,
+                        hospital_id,
+                        available_days_json,
+                        available_time,
+                        off_dates_json,
+                        avatar,
+                        email
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doctor_id,
+                        name,
+                        specialty,
+                        profile.get("qualification", ""),
+                        profile.get("hospital", ""),
+                        profile.get("hospital_id", ""),
+                        json.dumps(profile.get("available_days") or []),
+                        profile.get("available_time", ""),
+                        json.dumps(profile.get("off_dates") or []),
+                        profile.get("avatar", ""),
+                        profile.get("email", ""),
+                    ),
+                )
+
+                inserted += max(cursor.rowcount, 0)
+
+        return inserted
+
     def get_doctor_by_id(self, doc_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM doctors WHERE id = ?", (doc_id,)).fetchone()
@@ -572,23 +700,61 @@ class RecordsStore:
             return self._row_to_doctor(updated)
 
     # ------------------ Pairing Operations (Layer 2) ------------------
-
-    def create_pairing(self, patient_name: str, doctor_id: str, notes: Optional[str] = None) -> Dict[str, Any]:
+    def create_pairing(
+        self,
+        patient_name: str,
+        doctor_id: str,
+        notes: Optional[str] = None,
+        patient_uid: Optional[str] = None
+    ) -> Dict[str, Any]:
         doc = self.get_doctor_by_id(doctor_id)
         if not doc:
             raise ValueError("Doctor not found")
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT * FROM pairings WHERE LOWER(patient_name) = ? AND doctor_id = ?",
-                (patient_name.lower(), doctor_id)
+                """
+                SELECT * FROM pairings
+                WHERE (
+                    patient_uid = ?
+                    OR (patient_uid IS NULL AND LOWER(patient_name) = ?)
+                )
+                AND doctor_id = ?
+                """,
+                (patient_uid, patient_name.lower(), doctor_id)
             ).fetchone()
+
             if existing:
-                return dict(existing)
+                pairing_id = existing["id"]
+
+                # Attach the account ID to an older name-only pairing.
+                if patient_uid and not existing["patient_uid"]:
+                    conn.execute(
+                        "UPDATE pairings SET patient_uid = ? WHERE id = ?",
+                        (patient_uid, pairing_id)
+                    )
+
+                # Reactivate an existing pairing if the patient pairs again.
+                conn.execute(
+                    """
+                    UPDATE pairings
+                    SET status = 'Active'
+                    WHERE id = ?
+                    """,
+                    (pairing_id,)
+                )
+
+                updated = conn.execute(
+                    "SELECT * FROM pairings WHERE id = ?",
+                    (pairing_id,)
+                ).fetchone()
+
+                return dict(updated)
 
             pairing = {
                 "id": f"pair_{uuid.uuid4().hex[:8]}",
                 "patient_name": patient_name,
+                "patient_uid": patient_uid,
                 "doctor_id": doctor_id,
                 "doctor_name": doc["name"],
                 "specialty": doc["specialty"],
@@ -597,31 +763,70 @@ class RecordsStore:
                 "notes": notes or "Patient initiated primary care pairing",
                 "created_at": datetime.now().isoformat()
             }
+
             conn.execute(
                 """
-                INSERT INTO pairings (id, patient_name, doctor_id, doctor_name, specialty, hospital, status, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO pairings (
+                    id, patient_name, patient_uid, doctor_id,
+                    doctor_name, specialty, hospital, status,
+                    notes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    pairing["id"], pairing["patient_name"], pairing["doctor_id"],
-                    pairing["doctor_name"], pairing["specialty"], pairing["hospital"],
-                    pairing["status"], pairing["notes"], pairing["created_at"]
+                    pairing["id"],
+                    pairing["patient_name"],
+                    pairing["patient_uid"],
+                    pairing["doctor_id"],
+                    pairing["doctor_name"],
+                    pairing["specialty"],
+                    pairing["hospital"],
+                    pairing["status"],
+                    pairing["notes"],
+                    pairing["created_at"]
                 )
             )
+
             return pairing
 
-    def list_pairings(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_pairings(
+        self,
+        doctor_id: Optional[str] = None,
+        patient_name: Optional[str] = None,
+        patient_uid: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         query = "SELECT * FROM pairings WHERE 1=1"
         params: List[Any] = []
+
         if doctor_id:
             query += " AND doctor_id = ?"
             params.append(doctor_id)
-        if patient_name:
+
+        if patient_uid:
+            query += " AND patient_uid = ?"
+            params.append(patient_uid)
+        elif patient_name:
             query += " AND LOWER(patient_name) LIKE ?"
             params.append(f"%{patient_name.lower()}%")
+
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
-            return [dict(r) for r in rows]
+            return [dict(row) for row in rows]
+
+    def deactivate_pairing(self, pairing_id: str, patient_uid: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE pairings
+                SET status = 'Inactive'
+                WHERE id = ?
+                  AND patient_uid = ?
+                  AND LOWER(status) = 'active'
+                """,
+                (pairing_id, patient_uid)
+            )
+
+            return cursor.rowcount > 0
 
     # ------------------ Medical Reports Vault (Layer 1 & 3) ------------------
 
@@ -711,46 +916,168 @@ class RecordsStore:
 
     # ------------------ Appointments ------------------
 
+    @staticmethod
+    def _weekday_short(value: date) -> str:
+        return value.strftime("%a")
+
+    @staticmethod
+    def _parse_working_hours(value: str):
+        import re
+        parts = [part.strip() for part in (value or "").split("-")]
+        if len(parts) != 2:
+            return None
+        def to_minutes(raw):
+            match = re.fullmatch(r"(\d{1,2}):(\d{2})\s*(AM|PM)", raw.strip(), re.I)
+            if not match:
+                return None
+            hour, minute, meridiem = int(match.group(1)), int(match.group(2)), match.group(3).upper()
+            if hour < 1 or hour > 12 or minute > 59:
+                return None
+            hour = hour % 12 + (12 if meridiem == "PM" else 0)
+            return hour * 60 + minute
+        start, finish = map(to_minutes, parts)
+        if start is None or finish is None or finish <= start:
+            return None
+        return start, finish
+
+    def get_available_slots(self, doctor_id: str, appointment_date: str, slot_minutes: int = 30) -> List[str]:
+        try:
+            target = date.fromisoformat(appointment_date)
+        except ValueError:
+            raise ValueError("Date must use YYYY-MM-DD format")
+        if target < date.today():
+            return []
+        doctor = self.get_doctor_by_id(doctor_id)
+        if not doctor:
+            raise ValueError("Doctor not found")
+        if self._weekday_short(target) not in doctor.get("available_days", []):
+            return []
+        if appointment_date in doctor.get("off_dates", []):
+            return []
+        hours = self._parse_working_hours(doctor.get("available_time", ""))
+        if not hours:
+            return []
+        start, finish = hours
+        if target == date.today():
+            now = datetime.now()
+            current_minute = now.hour * 60 + now.minute
+            start = max(start, ((current_minute // slot_minutes) + 1) * slot_minutes)
+        with self._connect() as conn:
+            booked = {r[0] for r in conn.execute(
+                "SELECT time FROM appointments WHERE doctor_id = ? AND date = ? AND LOWER(status) NOT IN ('cancelled','canceled','rejected')",
+                (doctor_id, appointment_date)
+            ).fetchall()}
+            blocked = {r[0] for r in conn.execute(
+                "SELECT time FROM doctor_blocked_slots WHERE doctor_id = ? AND date = ?",
+                (doctor_id, appointment_date)
+            ).fetchall()}
+        result = []
+        for minute in range(start, finish, slot_minutes):
+            if minute + slot_minutes > finish:
+                break
+            hour24, mins = divmod(minute, 60)
+            suffix = "AM" if hour24 < 12 else "PM"
+            hour12 = hour24 % 12 or 12
+            label = f"{hour12:02d}:{mins:02d} {suffix}"
+            if label not in booked and label not in blocked:
+                result.append(label)
+        return result
+
+    def get_doctor_blocked_slots(self, doctor_id: str) -> List[Dict[str, str]]:
+        """Return all individually blocked appointment slots for one doctor."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT date, time FROM doctor_blocked_slots WHERE doctor_id = ? ORDER BY date, time",
+                (doctor_id,),
+            ).fetchall()
+        return [{"date": row[0], "time": row[1]} for row in rows]
+
+    def set_doctor_slot_blocked(self, doctor_id: str, appointment_date: str, slot_time: str, blocked: bool) -> bool:
+        if not self.get_doctor_by_id(doctor_id):
+            raise ValueError("Doctor not found")
+        if blocked:
+            with self._connect() as conn:
+                active = conn.execute("""SELECT 1 FROM appointments WHERE doctor_id=? AND date=? AND time=?
+                    AND LOWER(status) NOT IN ('cancelled','canceled','rejected') LIMIT 1""",
+                    (doctor_id, appointment_date, slot_time)).fetchone()
+                if active:
+                    raise ValueError("This slot already has an appointment")
+                conn.execute("INSERT OR IGNORE INTO doctor_blocked_slots (doctor_id,date,time,created_at) VALUES (?,?,?,?)",
+                    (doctor_id, appointment_date, slot_time, datetime.now().isoformat()))
+        else:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM doctor_blocked_slots WHERE doctor_id=? AND date=? AND time=?",
+                    (doctor_id, appointment_date, slot_time))
+        return True
+
     def book_appointment(self, appointment_data: Dict[str, Any]) -> Dict[str, Any]:
         appt_id = f"apt_{uuid.uuid4().hex[:8]}"
         created_at = datetime.now().isoformat()
         status = appointment_data.get("status", "Confirmed")
+        doctor_id = appointment_data.get("doctor_id", "")
+        appointment_date = appointment_data.get("date", "")
+        slot_time = appointment_data.get("time", "")
+        # Validate schedule before entering the write transaction for a useful error;
+        # repeat occupancy checks under BEGIN IMMEDIATE to serialize concurrent bookings.
+        available = self.get_available_slots(doctor_id, appointment_date)
+        if slot_time not in available:
+            raise ValueError("This appointment time is unavailable. Please choose another slot.")
         appointment_data["id"] = appt_id
         appointment_data["created_at"] = created_at
         appointment_data["status"] = status
-
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO appointments
-                (id, patient_name, patient_phone, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    appt_id,
-                    appointment_data.get("patient_name", ""),
-                    appointment_data.get("patient_phone", ""),
-                    appointment_data.get("doctor_id", ""),
-                    appointment_data.get("doctor_name", ""),
-                    appointment_data.get("doctor_specialty", ""),
-                    appointment_data.get("hospital", ""),
-                    appointment_data.get("date", ""),
-                    appointment_data.get("time", ""),
-                    appointment_data.get("reason", ""),
-                    appointment_data.get("report_token"),
-                    status,
-                    created_at
-                )
-            )
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            doctor = conn.execute("SELECT * FROM doctors WHERE id=?", (doctor_id,)).fetchone()
+            if not doctor:
+                raise ValueError("Doctor not found")
+            target = date.fromisoformat(appointment_date)
+            days = json.loads(doctor["available_days_json"] or "[]")
+            off_dates = json.loads(doctor["off_dates_json"] or "[]")
+            hours = self._parse_working_hours(doctor["available_time"] or "")
+            if target < date.today() or target.strftime("%a") not in days or appointment_date in off_dates or not hours:
+                raise ValueError("Doctor is not available on this date")
+            active = conn.execute("""SELECT 1 FROM appointments WHERE doctor_id=? AND date=? AND time=?
+                AND LOWER(status) NOT IN ('cancelled','canceled','rejected') LIMIT 1""", (doctor_id, appointment_date, slot_time)).fetchone()
+            blocked = conn.execute("SELECT 1 FROM doctor_blocked_slots WHERE doctor_id=? AND date=? AND time=? LIMIT 1",
+                (doctor_id, appointment_date, slot_time)).fetchone()
+            minutes = self._parse_working_hours(doctor["available_time"] or "")
+            import re
+            parsed = re.fullmatch(r"(\d{1,2}):(\d{2})\s*(AM|PM)", slot_time.strip(), re.I)
+            if parsed:
+                h, m, mer = int(parsed.group(1)), int(parsed.group(2)), parsed.group(3).upper()
+                slot_minute = ((h % 12) + (12 if mer == "PM" else 0)) * 60 + m
+            else:
+                slot_minute = -1
+            if active or blocked or not minutes or not (minutes[0] <= slot_minute < minutes[1]) or slot_minute + 30 > minutes[1]:
+                raise ValueError("This appointment time has just been booked or blocked. Please choose another slot.")
+            conn.execute("""INSERT INTO appointments
+                (id, patient_name, patient_phone, patient_uid, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (appt_id, appointment_data.get("patient_name", ""), appointment_data.get("patient_phone", ""), appointment_data.get("patient_uid"), doctor_id,
+                 appointment_data.get("doctor_name", ""), appointment_data.get("doctor_specialty", ""), appointment_data.get("hospital", ""),
+                 appointment_date, slot_time, appointment_data.get("reason", ""), appointment_data.get("report_token"), status, created_at))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise ValueError("This appointment time has just been booked. Please choose another slot.")
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
         return appointment_data
 
-    def list_appointments(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, hospital_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_appointments(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, hospital_id: Optional[str] = None, patient_uid: Optional[str] = None) -> List[Dict[str, Any]]:
         query = "SELECT * FROM appointments WHERE 1=1"
         params: List[Any] = []
         if doctor_id:
             query += " AND doctor_id = ?"
             params.append(doctor_id)
-        if patient_name:
+        if patient_uid:
+            query += " AND patient_uid = ?"
+            params.append(patient_uid)
+        elif patient_name:
             query += " AND LOWER(patient_name) LIKE ?"
             params.append(f"%{patient_name.lower()}%")
         if hospital_id:

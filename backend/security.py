@@ -1,4 +1,9 @@
 import time
+import os
+import json
+import hmac
+import hashlib
+import base64
 from collections import defaultdict
 from typing import Dict, List, Optional
 from fastapi import Request, HTTPException
@@ -124,3 +129,27 @@ def verify_honeypot(trap_value: Optional[str]):
             detail="Automated bot submission detected via honeypot trap."
         )
 
+
+
+# Signed short-lived sessions for role/ownership checks on clinical workflows.
+_SESSION_SECRET = os.environ.get("MEDISYNC_SESSION_SECRET", "medisync-local-development-secret-change-before-deploy").encode("utf-8")
+
+def issue_session_token(uid: str, lifetime_seconds: int = 8 * 60 * 60) -> str:
+    payload = json.dumps({"uid": uid, "exp": int(time.time()) + lifetime_seconds}, separators=(",", ":")).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signature = hmac.new(_SESSION_SECRET, encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{signature}"
+
+def verify_session_token(token: str) -> Optional[str]:
+    try:
+        encoded, signature = token.split(".", 1)
+        expected = hmac.new(_SESSION_SECRET, encoded.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            return None
+        payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        data = json.loads(payload.decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return str(data.get("uid") or "") or None
+    except Exception:
+        return None
