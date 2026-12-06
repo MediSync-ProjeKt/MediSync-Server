@@ -3,11 +3,82 @@ import os
 import sqlite3
 import uuid
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import qrcode
 import io
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(__file__), "data", "medisync.db")
+
+
+def _get_database_url() -> str:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+class _DBCursor:
+    def __init__(self, cur, is_postgres: bool):
+        self._cur = cur
+        self._is_postgres = is_postgres
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+    def fetchone(self) -> Optional[Dict[str, Any]]:
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def fetchall(self) -> List[Dict[str, Any]]:
+        rows = self._cur.fetchall()
+        return [dict(r) for r in rows]
+
+
+class _DBConn:
+    def __init__(self, database_url: str):
+        self._is_postgres = bool(database_url)
+        if self._is_postgres:
+            if psycopg is None:
+                raise RuntimeError("psycopg is required when DATABASE_URL is set")
+            # Ensure SSL for Supabase if not already specified
+            conn_url = database_url
+            if "supabase.co" in conn_url and "sslmode=" not in conn_url:
+                sep = "&" if "?" in conn_url else "?"
+                conn_url = f"{conn_url}{sep}sslmode=require"
+            self._conn = psycopg.connect(conn_url, row_factory=dict_row)
+        else:
+            os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+            self._conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        finally:
+            self._conn.close()
+
+    def execute(self, sql: str, params: Tuple[Any, ...] | List[Any] = ()) -> _DBCursor:
+        if self._is_postgres:
+            sql = sql.replace("?", "%s")
+        cur = self._conn.execute(sql, tuple(params))
+        return _DBCursor(cur, self._is_postgres)
+
 
 DEFAULT_HOSPITALS = [
     {
@@ -132,126 +203,146 @@ DEFAULT_USERS = [
 
 
 class RecordsStore:
-    """SQLite-backed relational store for MediSync users, doctors, hospitals, reports, pairings, and appointments."""
+    """
+    Relational store for MediSync supporting Supabase PostgreSQL (via DATABASE_URL)
+    with automatic local SQLite fallback when DATABASE_URL is not set.
+    """
 
     def __init__(self):
+        self._database_url = _get_database_url()
+        self.backend_name = "supabase_postgres" if self._database_url else "sqlite"
         self._ensure_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self) -> _DBConn:
+        return _DBConn(self._database_url)
 
     def _ensure_db(self):
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    uid TEXT PRIMARY KEY,
-                    email TEXT UNIQUE NOT NULL,
-                    password TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    phone TEXT DEFAULT '',
-                    mrn TEXT,
-                    doctor_id TEXT,
-                    hospital_id TEXT,
-                    specialty TEXT,
-                    created_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS hospitals (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    address TEXT DEFAULT '',
-                    phone TEXT DEFAULT '',
-                    email TEXT DEFAULT '',
-                    departments_json TEXT DEFAULT '[]',
-                    doctor_ids_json TEXT DEFAULT '[]',
-                    rating REAL DEFAULT 4.8,
-                    is_verified INTEGER DEFAULT 1
-                );
-
-                CREATE TABLE IF NOT EXISTS doctors (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    specialty TEXT NOT NULL,
-                    qualification TEXT DEFAULT '',
-                    hospital TEXT DEFAULT '',
-                    hospital_id TEXT DEFAULT '',
-                    available_days_json TEXT DEFAULT '[]',
-                    available_time TEXT DEFAULT '',
-                    off_dates_json TEXT DEFAULT '[]',
-                    avatar TEXT DEFAULT '',
-                    email TEXT DEFAULT ''
-                );
-
-                CREATE TABLE IF NOT EXISTS reports (
-                    id TEXT PRIMARY KEY,
-                    token TEXT UNIQUE NOT NULL,
-                    patient_name TEXT NOT NULL,
-                    filename TEXT DEFAULT '',
-                    file_path TEXT DEFAULT '',
-                    report_type TEXT DEFAULT 'Laboratory Pathology',
-                    source TEXT DEFAULT 'Uploaded by Patient',
-                    report_notes TEXT,
-                    extracted_raw_text TEXT DEFAULT '',
-                    analysis_json TEXT DEFAULT '{}',
-                    doctor_notes_json TEXT DEFAULT '[]',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS pairings (
-                    id TEXT PRIMARY KEY,
-                    patient_name TEXT NOT NULL,
-                    doctor_id TEXT NOT NULL,
-                    doctor_name TEXT NOT NULL,
-                    specialty TEXT DEFAULT '',
-                    hospital TEXT DEFAULT '',
-                    status TEXT DEFAULT 'Active',
-                    notes TEXT DEFAULT '',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS hospital_pairings (
-                    id TEXT PRIMARY KEY,
-                    patient_name TEXT NOT NULL,
-                    hospital_id TEXT NOT NULL,
-                    hospital_name TEXT NOT NULL,
-                    mrn TEXT NOT NULL,
-                    status TEXT DEFAULT 'Active',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS appointments (
-                    id TEXT PRIMARY KEY,
-                    patient_name TEXT NOT NULL,
-                    patient_phone TEXT DEFAULT '',
-                    doctor_id TEXT NOT NULL,
-                    doctor_name TEXT DEFAULT '',
-                    doctor_specialty TEXT DEFAULT '',
-                    hospital TEXT DEFAULT '',
-                    date TEXT NOT NULL,
-                    time TEXT NOT NULL,
-                    reason TEXT DEFAULT '',
-                    report_token TEXT,
-                    status TEXT DEFAULT 'Confirmed',
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS medical_profiles (
-                    uid TEXT PRIMARY KEY,
-                    patient_name TEXT NOT NULL,
-                    metrics_json TEXT DEFAULT '{}',
-                    classifications_json TEXT DEFAULT '{}',
-                    updated_at TEXT NOT NULL
-                );
-                """
+        ddl_statements = [
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                uid TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                phone TEXT DEFAULT '',
+                mrn TEXT,
+                doctor_id TEXT,
+                hospital_id TEXT,
+                specialty TEXT,
+                created_at TEXT
             )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS hospitals (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                address TEXT DEFAULT '',
+                phone TEXT DEFAULT '',
+                email TEXT DEFAULT '',
+                departments_json TEXT DEFAULT '[]',
+                doctor_ids_json TEXT DEFAULT '[]',
+                rating DOUBLE PRECISION DEFAULT 4.8,
+                is_verified INTEGER DEFAULT 1
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS doctors (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                specialty TEXT NOT NULL,
+                qualification TEXT DEFAULT '',
+                hospital TEXT DEFAULT '',
+                hospital_id TEXT DEFAULT '',
+                available_days_json TEXT DEFAULT '[]',
+                available_time TEXT DEFAULT '',
+                off_dates_json TEXT DEFAULT '[]',
+                avatar TEXT DEFAULT '',
+                email TEXT DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS reports (
+                id TEXT PRIMARY KEY,
+                token TEXT UNIQUE NOT NULL,
+                patient_name TEXT NOT NULL,
+                filename TEXT DEFAULT '',
+                file_path TEXT DEFAULT '',
+                report_type TEXT DEFAULT 'Laboratory Pathology',
+                source TEXT DEFAULT 'Uploaded by Patient',
+                report_notes TEXT,
+                extracted_raw_text TEXT DEFAULT '',
+                analysis_json TEXT DEFAULT '{}',
+                doctor_notes_json TEXT DEFAULT '[]',
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS pairings (
+                id TEXT PRIMARY KEY,
+                patient_name TEXT NOT NULL,
+                doctor_id TEXT NOT NULL,
+                doctor_name TEXT NOT NULL,
+                specialty TEXT DEFAULT '',
+                hospital TEXT DEFAULT '',
+                status TEXT DEFAULT 'Active',
+                notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS hospital_pairings (
+                id TEXT PRIMARY KEY,
+                patient_name TEXT NOT NULL,
+                hospital_id TEXT NOT NULL,
+                hospital_name TEXT NOT NULL,
+                mrn TEXT NOT NULL,
+                status TEXT DEFAULT 'Active',
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS appointments (
+                id TEXT PRIMARY KEY,
+                patient_name TEXT NOT NULL,
+                patient_phone TEXT DEFAULT '',
+                doctor_id TEXT NOT NULL,
+                doctor_name TEXT DEFAULT '',
+                doctor_specialty TEXT DEFAULT '',
+                hospital TEXT DEFAULT '',
+                date TEXT NOT NULL,
+                time TEXT NOT NULL,
+                reason TEXT DEFAULT '',
+                report_token TEXT,
+                status TEXT DEFAULT 'Confirmed',
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_appointment_slot
+                ON appointments (doctor_id, date, time)
+                WHERE status != 'Cancelled'
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_appointments_doctor_date
+                ON appointments (doctor_id, date)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS medical_profiles (
+                uid TEXT PRIMARY KEY,
+                patient_name TEXT NOT NULL,
+                metrics_json TEXT DEFAULT '{}',
+                classifications_json TEXT DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            )
+            """,
+        ]
 
-            # Seed defaults only if tables are empty
-            if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        with self._connect() as conn:
+            for stmt in ddl_statements:
+                conn.execute(stmt)
+
+            if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
                 for u in DEFAULT_USERS:
                     conn.execute(
                         """
@@ -265,7 +356,7 @@ class RecordsStore:
                         )
                     )
 
-            if conn.execute("SELECT COUNT(*) FROM hospitals").fetchone()[0] == 0:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM hospitals").fetchone()["cnt"] == 0:
                 for h in DEFAULT_HOSPITALS:
                     conn.execute(
                         """
@@ -279,7 +370,7 @@ class RecordsStore:
                         )
                     )
 
-            if conn.execute("SELECT COUNT(*) FROM doctors").fetchone()[0] == 0:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM doctors").fetchone()["cnt"] == 0:
                 for d in DEFAULT_DOCTORS:
                     conn.execute(
                         """
@@ -294,7 +385,7 @@ class RecordsStore:
                         )
                     )
 
-            if conn.execute("SELECT COUNT(*) FROM pairings").fetchone()[0] == 0:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM pairings").fetchone()["cnt"] == 0:
                 conn.execute(
                     """
                     INSERT INTO pairings (id, patient_name, doctor_id, doctor_name, specialty, hospital, status, notes, created_at)
@@ -307,7 +398,7 @@ class RecordsStore:
                     )
                 )
 
-            if conn.execute("SELECT COUNT(*) FROM hospital_pairings").fetchone()[0] == 0:
+            if conn.execute("SELECT COUNT(*) AS cnt FROM hospital_pairings").fetchone()["cnt"] == 0:
                 conn.execute(
                     """
                     INSERT INTO hospital_pairings (id, patient_name, hospital_id, hospital_name, mrn, status, created_at)
@@ -321,14 +412,14 @@ class RecordsStore:
                 )
 
     @staticmethod
-    def _row_to_user(row: sqlite3.Row, include_password: bool = False) -> Dict[str, Any]:
+    def _row_to_user(row: Dict[str, Any], include_password: bool = False) -> Dict[str, Any]:
         u = dict(row)
         if not include_password:
             u.pop("password", None)
         return u
 
     @staticmethod
-    def _row_to_hospital(row: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_hospital(row: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "id": row["id"],
             "name": row["name"],
@@ -342,7 +433,7 @@ class RecordsStore:
         }
 
     @staticmethod
-    def _row_to_doctor(row: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_doctor(row: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "id": row["id"],
             "name": row["name"],
@@ -358,7 +449,7 @@ class RecordsStore:
         }
 
     @staticmethod
-    def _row_to_report(row: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_report(row: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "id": row["id"],
             "token": row["token"],
@@ -485,7 +576,7 @@ class RecordsStore:
                 (patient_name.lower(), hospital_id)
             ).fetchone()
             if existing:
-                return dict(existing)
+                return existing
 
             pairing = {
                 "id": f"hp_{uuid.uuid4().hex[:8]}",
@@ -511,26 +602,22 @@ class RecordsStore:
     def list_hospital_pairings(self, patient_name: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             if patient_name:
-                rows = conn.execute(
+                return conn.execute(
                     "SELECT * FROM hospital_pairings WHERE LOWER(patient_name) LIKE ?",
                     (f"%{patient_name.lower()}%",)
                 ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM hospital_pairings").fetchall()
-            return [dict(r) for r in rows]
+            return conn.execute("SELECT * FROM hospital_pairings").fetchall()
 
     def get_hospital_analytics(self, hospital_id: str) -> Dict[str, Any]:
         hosp = self.get_hospital_by_id(hospital_id)
         hosp_name = hosp["name"] if hosp else ""
         with self._connect() as conn:
-            appts = [
-                dict(r) for r in conn.execute(
-                    "SELECT * FROM appointments WHERE hospital = ?", (hosp_name,)
-                ).fetchall()
-            ]
+            appts = conn.execute(
+                "SELECT * FROM appointments WHERE hospital = ?", (hosp_name,)
+            ).fetchall()
             paired_count = conn.execute(
-                "SELECT COUNT(*) FROM hospital_pairings WHERE hospital_id = ?", (hospital_id,)
-            ).fetchone()[0]
+                "SELECT COUNT(*) AS cnt FROM hospital_pairings WHERE hospital_id = ?", (hospital_id,)
+            ).fetchone()["cnt"]
 
         dept_counts: Dict[str, int] = {}
         for a in appts:
@@ -608,7 +695,6 @@ class RecordsStore:
                 "slots": []
             }
 
-        # Standard 30-min clinical slots (respecting doctor's configured window when parseable)
         base_slots = [
             "09:00 AM", "09:30 AM", "10:00 AM", "10:30 AM",
             "11:00 AM", "11:30 AM", "02:00 PM", "02:30 PM",
@@ -661,7 +747,7 @@ class RecordsStore:
                 (patient_name.lower(), doctor_id)
             ).fetchone()
             if existing:
-                return dict(existing)
+                return existing
 
             pairing = {
                 "id": f"pair_{uuid.uuid4().hex[:8]}",
@@ -697,8 +783,7 @@ class RecordsStore:
             query += " AND LOWER(patient_name) LIKE ?"
             params.append(f"%{patient_name.lower()}%")
         with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-            return [dict(r) for r in rows]
+            return conn.execute(query, params).fetchall()
 
     # ------------------ Medical Reports Vault (Layer 1 & 3) ------------------
 
@@ -718,9 +803,21 @@ class RecordsStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO reports
+                INSERT INTO reports
                 (id, token, patient_name, filename, file_path, report_type, source, report_notes, extracted_raw_text, analysis_json, doctor_notes_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    token = EXCLUDED.token,
+                    patient_name = EXCLUDED.patient_name,
+                    filename = EXCLUDED.filename,
+                    file_path = EXCLUDED.file_path,
+                    report_type = EXCLUDED.report_type,
+                    source = EXCLUDED.source,
+                    report_notes = EXCLUDED.report_notes,
+                    extracted_raw_text = EXCLUDED.extracted_raw_text,
+                    analysis_json = EXCLUDED.analysis_json,
+                    doctor_notes_json = EXCLUDED.doctor_notes_json,
+                    created_at = EXCLUDED.created_at
                 """,
                 (
                     report_id, token, report_data.get("patient_name", "Anonymous Patient"),
@@ -786,14 +883,13 @@ class RecordsStore:
             )
             return True
 
-    # ------------------ Appointments ------------------
+    # ------------------ Appointments & Queues ------------------
 
     def book_appointment(self, appointment_data: Dict[str, Any]) -> Dict[str, Any]:
         doc_id = appointment_data.get("doctor_id", "")
         date_str = appointment_data.get("date", "").strip()
         time_str = appointment_data.get("time", "").strip()
 
-        # Check doctor availability & slot conflict atomically
         slot_info = self.get_doctor_slots(doc_id, date_str)
         if slot_info is not None:
             if not slot_info["available"] and not slot_info["slots"]:
@@ -818,28 +914,33 @@ class RecordsStore:
         appointment_data["status"] = status
 
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO appointments
-                (id, patient_name, patient_phone, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    appt_id,
-                    appointment_data.get("patient_name", ""),
-                    appointment_data.get("patient_phone", ""),
-                    appointment_data.get("doctor_id", ""),
-                    appointment_data.get("doctor_name", ""),
-                    appointment_data.get("doctor_specialty", ""),
-                    appointment_data.get("hospital", ""),
-                    appointment_data.get("date", ""),
-                    appointment_data.get("time", ""),
-                    appointment_data.get("reason", ""),
-                    appointment_data.get("report_token"),
-                    status,
-                    created_at
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO appointments
+                    (id, patient_name, patient_phone, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        appt_id,
+                        appointment_data.get("patient_name", ""),
+                        appointment_data.get("patient_phone", ""),
+                        doc_id,
+                        appointment_data.get("doctor_name", ""),
+                        appointment_data.get("doctor_specialty", ""),
+                        appointment_data.get("hospital", ""),
+                        date_str,
+                        time_str,
+                        appointment_data.get("reason", ""),
+                        appointment_data.get("report_token"),
+                        status,
+                        created_at
+                    )
                 )
-            )
+            except Exception as e:
+                if "unique" in str(e).lower() or "idx_unique_active_appointment_slot" in str(e).lower():
+                    raise ValueError(f"Time slot {time_str} on {date_str} is already booked")
+                raise
         return appointment_data
 
     def list_appointments(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, hospital_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -858,8 +959,7 @@ class RecordsStore:
                 params.append(hosp["name"])
         query += " ORDER BY date ASC, time ASC"
         with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-            return [dict(r) for r in rows]
+            return conn.execute(query, params).fetchall()
 
     def update_appointment_status(self, appt_id: str, new_status: str) -> bool:
         with self._connect() as conn:
@@ -916,7 +1016,6 @@ class RecordsStore:
                 "status": p.get("status", "Normal"),
                 "date": date_short,
             })
-            # Keep last 20 readings per biomarker
             history = history[-20:]
             metrics[name] = {
                 "name": name,
@@ -932,8 +1031,13 @@ class RecordsStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO medical_profiles (uid, patient_name, metrics_json, classifications_json, updated_at)
+                INSERT INTO medical_profiles (uid, patient_name, metrics_json, classifications_json, updated_at)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (uid) DO UPDATE SET
+                    patient_name = EXCLUDED.patient_name,
+                    metrics_json = EXCLUDED.metrics_json,
+                    classifications_json = EXCLUDED.classifications_json,
+                    updated_at = EXCLUDED.updated_at
                 """,
                 (uid, patient_name, json.dumps(metrics), json.dumps(classifications), datetime.now().isoformat())
             )

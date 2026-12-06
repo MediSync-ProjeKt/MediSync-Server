@@ -605,7 +605,12 @@ async def get_hospital_analytics(hospital_id: str):
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "service": "medisync-server", "version": "2.5.0", "database": "sqlite"}
+    return {
+        "status": "ok",
+        "service": "medisync-server",
+        "version": "2.5.0",
+        "database": records_store.backend_name
+    }
 
 @app.get("/")
 async def api_root():
