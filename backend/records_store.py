@@ -913,6 +913,13 @@ class RecordsStore:
                 if weekday not in (doc.get("available_days") or []):
                     raise ValueError(f"Doctor does not hold clinic on {weekday}")
 
+            same_day_existing = conn.execute(
+                "SELECT id FROM appointments WHERE LOWER(patient_name) = ? AND doctor_id = ? AND date = ? AND status != 'Cancelled'",
+                (appointment_data.get("patient_name", "").strip().lower(), doc_id, date_str)
+            ).fetchone()
+            if same_day_existing:
+                raise ValueError(f"You already have an active appointment with this doctor on {date_str}")
+
             conflict = conn.execute(
                 "SELECT id FROM appointments WHERE doctor_id = ? AND date = ? AND time = ? AND status != 'Cancelled'",
                 (doc_id, date_str, time_str)
