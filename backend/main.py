@@ -241,6 +241,17 @@ async def chat_with_rag(req: ChatRequest):
     )
     return result
 
+@app.get("/api/agent-status")
+async def get_agent_status():
+    """Returns Agentic RAG and Clinical Knowledge Base readiness without exposing secrets."""
+    return {
+        "agent_ready": True,
+        "gemini_configured": bool(rag_chatbot._get_api_key()),
+        "kb_panels": len(rag_engine.kb.get("panels", {})),
+        "kb_parameters": len(rag_engine.kb.get("parameters", {})),
+        "database": records_store.backend_name,
+    }
+
 @app.get("/api/knowledge-base")
 async def get_medical_knowledge_base():
     """
@@ -283,13 +294,29 @@ async def analyze_report(
         rag_context = rag_engine.retrieve_context_for_parameters(detected_parameters)
 
         # 4. Generate Grounded Structured Analysis via MedGemma Connector
+        is_multimodal = bool(doc_data.get("needs_multimodal", False))
         analysis = await medgemma_connector.generate_structured_analysis(
             extracted_text=extracted_text,
             detected_parameters=detected_parameters,
             rag_context=rag_context,
             metadata=metadata,
-            filename=filename
+            filename=filename,
+            file_bytes=content,
+            mime_type=file.content_type or "",
+            is_image=is_multimodal
         )
+
+        # If multimodal Vision OCR extracted values from an image/scanned PDF where pypdf yielded empty text,
+        # reconstruct searchable raw text from Vision output so RAG & search index it properly.
+        if not extracted_text and isinstance(analysis, dict):
+            ocr_lines = []
+            if analysis.get("extracted_ocr_summary"):
+                ocr_lines.append(str(analysis["extracted_ocr_summary"]))
+            for p in analysis.get("parameters", []):
+                ocr_lines.append(
+                    f"{p.get('name')}: {p.get('value')} (Ref: {p.get('reference_range', 'N/A')}) [{p.get('status', 'Normal')}]"
+                )
+            extracted_text = "\n".join(ocr_lines).strip()
 
         # 5. Store Record in Database
         report_data = {
@@ -299,7 +326,7 @@ async def analyze_report(
             "report_type": report_type or "Laboratory Pathology",
             "source": "Uploaded by Patient",
             "report_notes": report_notes,
-            "extracted_raw_text": extracted_text[:2000],
+            "extracted_raw_text": extracted_text[:50000],
             "analysis": analysis,
             "doctor_notes": []
         }

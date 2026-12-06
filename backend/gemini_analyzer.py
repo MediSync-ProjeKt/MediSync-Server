@@ -7,7 +7,7 @@ from pypdf import PdfReader
 from io import BytesIO
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-GEMINI_FALLBACK_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
+GEMINI_FALLBACK_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
 
 SYSTEM_INSTRUCTION = """
 You are an expert, compassionate Medical Report Explainer and Clinical Laboratory Analyst.

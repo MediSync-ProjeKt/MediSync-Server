@@ -3,6 +3,7 @@ import json
 import httpx
 from typing import Dict, Any, Optional
 from backend.rag_engine import rag_engine
+from backend.gemini_client import gemini_client
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 
@@ -45,25 +46,29 @@ class VoicePipeline:
         )
 
         # 3. Model call if API key present
-        if self.api_key:
+        api_key = (self.api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+        if api_key:
             try:
                 payload = {
-                    "system_instruction": {"parts": [{"text": VOICE_SYSTEM_PROMPT}]},
+                    "systemInstruction": {"parts": [{"text": VOICE_SYSTEM_PROMPT}]},
                     "contents": [{"role": "user", "parts": [{"text": full_prompt}]}],
                     "generationConfig": {"temperature": 0.25, "maxOutputTokens": 220}
                 }
-                async with httpx.AsyncClient(timeout=15.0) as client:
-                    resp = await client.post(
-                        f"{GEMINI_API_URL}?key={self.api_key}",
-                        json=payload,
-                        headers={"Content-Type": "application/json"}
-                    )
-                    if resp.status_code == 200:
-                        candidates = resp.json().get("candidates", [])
-                        if candidates:
-                            answer = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+                resp_json, _ = await gemini_client.generate_content(
+                    api_key=api_key,
+                    payload=payload,
+                    timeout=20.0
+                )
+                if resp_json:
+                    candidates = resp_json.get("candidates", [])
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        answer = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                        if answer:
                             return {
                                 "transcript": query_text,
+                                "reply": answer,
+                                "spoken_summary": answer,
                                 "speech_response": answer,
                                 "source": "Gemini-RAG Voice Pipeline"
                             }
@@ -85,6 +90,8 @@ class VoicePipeline:
 
         return {
             "transcript": query_text,
+            "reply": resp,
+            "spoken_summary": resp,
             "speech_response": resp,
             "source": "MediSync Clinical RAG Engine"
         }

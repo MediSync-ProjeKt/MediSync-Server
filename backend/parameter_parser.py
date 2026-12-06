@@ -54,11 +54,12 @@ class ParameterParser:
     def parse_parameters(self, text: str) -> List[Dict[str, Any]]:
         """
         Scans document text against medical knowledge base parameters,
-        extracts observed values, units, and intervals, and computes mathematical status.
+        extracts observed values, units, and intervals (same-line or multi-line PDF cells),
+        and computes mathematical status.
         """
         results = []
         kb_params = self.kb.get("parameters", {})
-        lower_text = text.lower()
+        lines = text.splitlines()
 
         for param_id, param_def in kb_params.items():
             canonical_name = param_def.get("canonical_name", param_id.title())
@@ -71,91 +72,111 @@ class ParameterParser:
 
             found_match = False
             for alias in aliases:
-                # Regex matching: alias followed by separators and a numeric value (e.g., "Hemoglobin : 11.4 g/dL")
-                # Also capture optional trailing reference intervals (e.g. "(12.0 - 15.5)" or "Ref: 12.0 - 17.0")
-                pattern = rf"(?:^|\b|\n){re.escape(alias)}[\s:\-=|\t]+([<>]?\s*\d+(?:\.\d+)?)\s*([a-zA-Z%\/µ\^0-9]+)?(?:[^\n\d]*?(\d+(?:\.\d+)?\s*(?:-|to)\s*\d+(?:\.\d+)?))?"
-                
-                for line in text.splitlines():
-                    if alias in line.lower():
-                        match = re.search(rf"(?:^|\b){re.escape(alias)}(?:\s*\(.*?\))?[\s:\-=|\t]+([<>]?\s*\d+(?:\.\d+)?)", line, re.IGNORECASE)
-                        if match:
-                            raw_val_str = match.group(1).strip()
-                            clean_num_str = re.sub(r'[^\d\.]', '', raw_val_str)
-                            
+                alias_boundary = rf"(?:^|\b){re.escape(alias)}(?:\b|$)"
+
+                for idx, line in enumerate(lines):
+                    if not re.search(alias_boundary, line, re.IGNORECASE):
+                        continue
+
+                    # 1. Same-line match (allows optional method/specimen notes before value)
+                    match = re.search(
+                        rf"(?:^|\b){re.escape(alias)}(?:\s*\(.*?\))?(?:[\s:\-=|\t]+|[^\n\d]{{0,35}}?[\s:\-=|\t]+)([<>]?\s*\d+(?:\.\d+)?)",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    context_line = line
+
+                    # 2. Multi-line PDF table fallback: test name on line idx, numeric value on line idx+1/idx+2
+                    if not match:
+                        for lookahead in range(1, 3):
+                            if idx + lookahead < len(lines):
+                                next_line = lines[idx + lookahead].strip()
+                                next_match = re.match(r"^([<>]?\s*\d+(?:\.\d+)?)\b", next_line)
+                                if next_match:
+                                    match = next_match
+                                    context_line = f"{line} {next_line}"
+                                    if idx + lookahead + 1 < len(lines):
+                                        context_line += " " + lines[idx + lookahead + 1].strip()
+                                    break
+
+                    if match:
+                        raw_val_str = match.group(1).strip()
+                        clean_num_str = re.sub(r'[^\d\.]', '', raw_val_str)
+
+                        try:
+                            num_val = float(clean_num_str)
+                        except ValueError:
+                            continue
+
+                        # Detect unit from context_line or fallback to KB unit
+                        detected_unit = unit
+                        unit_match = re.search(rf"{re.escape(raw_val_str)}\s*([a-zA-Z%\/µ\^0-9]+)", context_line)
+                        if unit_match and len(unit_match.group(1)) <= 12 and not unit_match.group(1).isdigit():
+                            detected_unit = unit_match.group(1).strip()
+
+                        # Detect reference interval printed in context_line if available
+                        detected_interval = default_interval
+                        range_match = re.search(r'(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)', context_line)
+                        min_ref = None
+                        max_ref = None
+
+                        if range_match:
                             try:
-                                num_val = float(clean_num_str)
+                                min_ref = float(range_match.group(1))
+                                max_ref = float(range_match.group(2))
+                                detected_interval = f"{min_ref} - {max_ref} {detected_unit}"
                             except ValueError:
-                                continue
+                                pass
 
-                            # Detect unit from line or fallback to KB unit
-                            detected_unit = unit
-                            unit_match = re.search(rf"{re.escape(raw_val_str)}\s*([a-zA-Z%\/µ\^0-9]+)", line)
-                            if unit_match and len(unit_match.group(1)) <= 10:
-                                detected_unit = unit_match.group(1).strip()
-
-                            # Detect reference interval printed on the same line if available
-                            detected_interval = default_interval
-                            range_match = re.search(r'(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)', line)
-                            min_ref = None
-                            max_ref = None
-                            
-                            if range_match:
+                        # If no range found on line, parse from standard KB interval
+                        if min_ref is None or max_ref is None:
+                            kb_range_match = re.search(r'(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)', default_interval)
+                            if kb_range_match:
                                 try:
-                                    min_ref = float(range_match.group(1))
-                                    max_ref = float(range_match.group(2))
-                                    detected_interval = f"{min_ref} - {max_ref} {detected_unit}"
+                                    min_ref = float(kb_range_match.group(1))
+                                    max_ref = float(kb_range_match.group(2))
                                 except ValueError:
                                     pass
 
-                            # If no range found on line, parse from standard KB interval
-                            if min_ref is None or max_ref is None:
-                                kb_range_match = re.search(r'(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)', default_interval)
-                                if kb_range_match:
-                                    try:
-                                        min_ref = float(kb_range_match.group(1))
-                                        max_ref = float(kb_range_match.group(2))
-                                    except ValueError:
-                                        pass
+                        # Classify status mathematically
+                        status = "Normal"
+                        is_out_of_range = False
+                        if min_ref is not None and max_ref is not None:
+                            if num_val < min_ref:
+                                status = "Low"
+                                is_out_of_range = True
+                            elif num_val > max_ref:
+                                status = "High"
+                                is_out_of_range = True
+                        elif "≥" in default_interval or ">=" in default_interval:
+                            bound_match = re.search(r'\d+(?:\.\d+)?', default_interval)
+                            if bound_match and num_val < float(bound_match.group(0)):
+                                status = "Low"
+                                is_out_of_range = True
+                        elif "<" in default_interval:
+                            bound_match = re.search(r'\d+(?:\.\d+)?', default_interval)
+                            if bound_match and num_val > float(bound_match.group(0)):
+                                status = "High"
+                                is_out_of_range = True
 
-                            # Classify status mathematically
-                            status = "Normal"
-                            is_out_of_range = False
-                            if min_ref is not None and max_ref is not None:
-                                if num_val < min_ref:
-                                    status = "Low"
-                                    is_out_of_range = True
-                                elif num_val > max_ref:
-                                    status = "High"
-                                    is_out_of_range = True
-                            elif "≥" in default_interval or ">=" in default_interval:
-                                bound_match = re.search(r'\d+(?:\.\d+)?', default_interval)
-                                if bound_match and num_val < float(bound_match.group(0)):
-                                    status = "Low"
-                                    is_out_of_range = True
-                            elif "<" in default_interval:
-                                bound_match = re.search(r'\d+(?:\.\d+)?', default_interval)
-                                if bound_match and num_val > float(bound_match.group(0)):
-                                    status = "High"
-                                    is_out_of_range = True
-
-                            results.append({
-                                "id": param_id,
-                                "name": canonical_name,
-                                "panel": param_def.get("panel", "general"),
-                                "value": f"{raw_val_str} {detected_unit}".strip(),
-                                "numeric_value": num_val,
-                                "unit": detected_unit,
-                                "reference_range": detected_interval,
-                                "status": status,
-                                "is_out_of_range": is_out_of_range,
-                                "clinical_definition": param_def.get("clinical_definition", ""),
-                                "elevation_interpretation": param_def.get("elevation_interpretation", ""),
-                                "decrease_interpretation": param_def.get("decrease_interpretation", ""),
-                                "biological_limitations": param_def.get("biological_limitations", ""),
-                                "doctor_discussion_points": param_def.get("doctor_discussion_points", "")
-                            })
-                            found_match = True
-                            break
+                        results.append({
+                            "id": param_id,
+                            "name": canonical_name,
+                            "panel": param_def.get("panel", "general"),
+                            "value": f"{raw_val_str} {detected_unit}".strip(),
+                            "numeric_value": num_val,
+                            "unit": detected_unit,
+                            "reference_range": detected_interval,
+                            "status": status,
+                            "is_out_of_range": is_out_of_range,
+                            "clinical_definition": param_def.get("clinical_definition", ""),
+                            "elevation_interpretation": param_def.get("elevation_interpretation", ""),
+                            "decrease_interpretation": param_def.get("decrease_interpretation", ""),
+                            "biological_limitations": param_def.get("biological_limitations", ""),
+                            "doctor_discussion_points": param_def.get("doctor_discussion_points", "")
+                        })
+                        found_match = True
+                        break
                 if found_match:
                     break
 
