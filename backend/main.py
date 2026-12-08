@@ -488,7 +488,8 @@ async def list_reports(
     current_user: dict = Depends(get_current_user),
 ):
     effective_uid = current_user.get("uid") if current_user.get("role") != "doctor" else patient_uid
-    return records_store.list_reports(patient_name=patient_name, report_type=report_type, patient_uid=effective_uid)
+    effective_name = patient_name or (current_user.get("name") if current_user.get("role") != "doctor" else None)
+    return records_store.list_reports(patient_name=effective_name, report_type=report_type, patient_uid=effective_uid)
 
 @app.get("/api/reports/{id_or_token}")
 async def get_report_by_token_or_id(id_or_token: str):
@@ -745,7 +746,7 @@ async def redeem_share_token(req: ShareRedeemRequest, current_user: dict = Depen
         medical_profile = records_store.get_medical_profile(patient_uid) if patient_uid else None
         reports = records_store.list_reports(
             patient_uid=patient_uid if patient_uid else None,
-            patient_name=None if patient_uid else patient_name,
+            patient_name=patient_name if patient_name else None,
         )
         return {
             "scope": "appointment_share",

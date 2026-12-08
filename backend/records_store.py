@@ -809,7 +809,10 @@ class RecordsStore:
         if doctor_id:
             query += " AND doctor_id = ?"
             params.append(doctor_id)
-        if patient_uid:
+        if patient_uid and patient_name:
+            query += " AND (patient_uid = ? OR ((patient_uid IS NULL OR patient_uid = '') AND LOWER(patient_name) = ?))"
+            params.extend([patient_uid, patient_name.strip().lower()])
+        elif patient_uid:
             query += " AND patient_uid = ?"
             params.append(patient_uid)
         elif patient_name:
@@ -883,7 +886,10 @@ class RecordsStore:
     def list_reports(self, patient_name: Optional[str] = None, report_type: Optional[str] = None, patient_uid: Optional[str] = None) -> List[Dict[str, Any]]:
         query = "SELECT * FROM reports WHERE 1=1"
         params: List[Any] = []
-        if patient_uid:
+        if patient_uid and patient_name:
+            query += " AND (patient_uid = ? OR ((patient_uid IS NULL OR patient_uid = '') AND LOWER(patient_name) = ?))"
+            params.extend([patient_uid, patient_name.strip().lower()])
+        elif patient_uid:
             query += " AND patient_uid = ?"
             params.append(patient_uid)
         elif patient_name:
@@ -1015,7 +1021,10 @@ class RecordsStore:
         if doctor_id:
             query += " AND doctor_id = ?"
             params.append(doctor_id)
-        if patient_uid:
+        if patient_uid and patient_name:
+            query += " AND (patient_uid = ? OR ((patient_uid IS NULL OR patient_uid = '') AND LOWER(patient_name) = ?))"
+            params.extend([patient_uid, patient_name.strip().lower()])
+        elif patient_uid:
             query += " AND patient_uid = ?"
             params.append(patient_uid)
         elif patient_name:
