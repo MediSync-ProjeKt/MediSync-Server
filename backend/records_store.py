@@ -902,7 +902,14 @@ class RecordsStore:
             cur = conn.execute("DELETE FROM reports WHERE id = ?", (report_id,))
             return cur.rowcount > 0
 
-    def add_doctor_notes(self, report_id: str, doctor_name: str, notes: str, prescription: Optional[str] = None) -> bool:
+    def add_doctor_notes(
+        self,
+        report_id: str,
+        doctor_name: str,
+        notes: str,
+        prescription: Optional[str] = None,
+        appointment_id: Optional[str] = None,
+    ) -> bool:
         with self._connect() as conn:
             row = conn.execute("SELECT doctor_notes_json FROM reports WHERE id = ?", (report_id,)).fetchone()
             if not row:
@@ -913,6 +920,7 @@ class RecordsStore:
                 "doctor_name": doctor_name,
                 "notes": notes,
                 "prescription": prescription or "",
+                "appointment_id": appointment_id or "",
                 "created_at": datetime.now().isoformat()
             })
             conn.execute(

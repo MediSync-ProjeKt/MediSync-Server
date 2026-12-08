@@ -118,6 +118,7 @@ class DoctorNotesRequest(BaseModel):
     doctor_name: str
     notes: str
     prescription: Optional[str] = None
+    appointment_id: Optional[str] = None
 
 class ScheduleUpdateRequest(BaseModel):
     available_days: List[str]
@@ -519,7 +520,13 @@ async def get_qr_image(token: str):
 @app.post("/api/reports/{report_id}/notes")
 async def add_doctor_notes(report_id: str, req: DoctorNotesRequest, current_user: dict = Depends(get_current_user)):
     require_doctor(current_user)
-    success = records_store.add_doctor_notes(report_id, req.doctor_name, req.notes, req.prescription)
+    success = records_store.add_doctor_notes(
+        report_id,
+        req.doctor_name,
+        req.notes,
+        req.prescription,
+        appointment_id=req.appointment_id,
+    )
     if not success:
         raise HTTPException(status_code=404, detail="Report not found")
     return {"message": "Doctor notes attached successfully", "report": records_store.get_report(report_id)}
