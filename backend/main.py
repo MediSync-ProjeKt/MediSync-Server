@@ -1,6 +1,6 @@
 import os
 import shutil
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Response, Request
+from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -17,7 +17,13 @@ from backend.rag_engine import rag_engine
 from backend.medgemma_connector import medgemma_connector
 from backend.voice_pipeline import voice_pipeline
 from backend.rag_chatbot import rag_chatbot
-from backend.security import inspect_request_for_bots, verify_honeypot
+from backend.security import (
+    create_access_token,
+    get_current_user,
+    inspect_request_for_bots,
+    require_doctor,
+    verify_honeypot,
+)
 
 app = FastAPI(
     title="MediSync Medical Ecosystem API",
@@ -120,9 +126,11 @@ class PairingRequest(BaseModel):
     patient_name: str
     doctor_id: str
     notes: Optional[str] = None
+    patient_uid: Optional[str] = None
 
 class HospitalPairRequest(BaseModel):
     patient_name: str
+    patient_uid: Optional[str] = None
 
 class HospitalDeliverReportRequest(BaseModel):
     patient_name: str
@@ -139,6 +147,7 @@ class AppointmentRequest(BaseModel):
     reason: str
     hospital_id: Optional[str] = None
     report_token: Optional[str] = None
+    patient_uid: Optional[str] = None
     bot_trap: Optional[str] = None  # Anti-Bot Honeypot
 
 class StatusUpdateRequest(BaseModel):
@@ -167,7 +176,8 @@ async def login(req: LoginRequest):
     user = records_store.authenticate_user(req.email, req.password, req.role)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    return {"success": True, "user": user, "token": f"jwt_{user['uid']}_session"}
+    jwt_token = create_access_token(user)
+    return {"success": True, "user": user, "access_token": jwt_token, "token": jwt_token}
 
 @app.post("/api/auth/register")
 async def register(req: RegisterRequest):
@@ -182,14 +192,17 @@ async def register(req: RegisterRequest):
             "hospital_id": req.hospital_id
         }
         created = records_store.register_user(user_dict)
-        return {"success": True, "user": created, "token": f"jwt_{created['uid']}_session"}
+        jwt_token = create_access_token(created)
+        return {"success": True, "user": created, "access_token": jwt_token, "token": jwt_token}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 
 @app.put("/api/auth/profile")
-async def update_profile(req: ProfileUpdateRequest):
+async def update_profile(req: ProfileUpdateRequest, current_user: dict = Depends(get_current_user)):
+    if current_user.get("uid") != req.uid:
+        raise HTTPException(status_code=403, detail="Cannot modify another user's profile")
     updated = records_store.update_user_profile(
         uid=req.uid,
         name=req.name,
@@ -201,7 +214,9 @@ async def update_profile(req: ProfileUpdateRequest):
     return {"success": True, "user": updated}
 
 @app.post("/api/auth/change-password")
-async def change_password(req: ChangePasswordRequest):
+async def change_password(req: ChangePasswordRequest, current_user: dict = Depends(get_current_user)):
+    if current_user.get("uid") != req.uid:
+        raise HTTPException(status_code=403, detail="Cannot change another user's password")
     try:
         ok = records_store.change_password(req.uid, req.current_password, req.new_password)
         if not ok:
@@ -211,11 +226,15 @@ async def change_password(req: ChangePasswordRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/api/patients/{uid}/medical-profile")
-async def get_patient_medical_profile(uid: str):
+async def get_patient_medical_profile(uid: str, current_user: dict = Depends(get_current_user)):
+    if current_user.get("role") != "doctor" and current_user.get("uid") != uid:
+        raise HTTPException(status_code=403, detail="Access denied to another patient's medical profile")
     return records_store.get_medical_profile(uid)
 
 @app.post("/api/patients/{uid}/medical-profile")
-async def sync_patient_medical_profile(uid: str, req: MedicalProfileUpdateRequest):
+async def sync_patient_medical_profile(uid: str, req: MedicalProfileUpdateRequest, current_user: dict = Depends(get_current_user)):
+    if current_user.get("uid") != uid:
+        raise HTTPException(status_code=403, detail="Cannot update another patient's medical profile")
     profile = records_store.upsert_medical_profile(
         uid=uid,
         patient_name=req.patient_name,
@@ -266,6 +285,7 @@ async def get_medical_knowledge_base():
 async def analyze_report(
     file: UploadFile = File(...),
     patient_name: str = Form("Anonymous Patient"),
+    patient_uid: Optional[str] = Form(None),
     report_notes: Optional[str] = Form(None),
     report_type: Optional[str] = Form("Laboratory Pathology"),
     bot_trap: Optional[str] = Form(None)  # Anti-Bot Honeypot
@@ -322,6 +342,7 @@ async def analyze_report(
 
         # 5. Store Record in Database
         report_data = {
+            "patient_uid": patient_uid or "",
             "patient_name": metadata.get("patient_name") or patient_name,
             "filename": filename,
             "file_path": file_path,
@@ -454,8 +475,14 @@ Remarks: Specimen satisfactory. Hydration follow-up advised."""
     }
 
 @app.get("/api/reports")
-async def list_reports(patient_name: Optional[str] = None, report_type: Optional[str] = None):
-    return records_store.list_reports(patient_name, report_type)
+async def list_reports(
+    patient_name: Optional[str] = None,
+    report_type: Optional[str] = None,
+    patient_uid: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    effective_uid = current_user.get("uid") if current_user.get("role") != "doctor" else patient_uid
+    return records_store.list_reports(patient_name=patient_name, report_type=report_type, patient_uid=effective_uid)
 
 @app.get("/api/reports/{id_or_token}")
 async def get_report_by_token_or_id(id_or_token: str):
@@ -467,7 +494,13 @@ async def get_report_by_token_or_id(id_or_token: str):
     return record
 
 @app.delete("/api/reports/{report_id}")
-async def delete_report(report_id: str):
+async def delete_report(report_id: str, current_user: dict = Depends(get_current_user)):
+    record = records_store.get_report(report_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Report not found")
+    rec_uid = record.get("patient_uid") or ""
+    if current_user.get("role") != "doctor" and rec_uid and rec_uid != current_user.get("uid"):
+        raise HTTPException(status_code=403, detail="Cannot delete another patient's report")
     success = records_store.delete_report(report_id)
     if not success:
         raise HTTPException(status_code=404, detail="Report not found")
@@ -479,7 +512,8 @@ async def get_qr_image(token: str):
     return Response(content=qr_bytes, media_type="image/png")
 
 @app.post("/api/reports/{report_id}/notes")
-async def add_doctor_notes(report_id: str, req: DoctorNotesRequest):
+async def add_doctor_notes(report_id: str, req: DoctorNotesRequest, current_user: dict = Depends(get_current_user)):
+    require_doctor(current_user)
     success = records_store.add_doctor_notes(report_id, req.doctor_name, req.notes, req.prescription)
     if not success:
         raise HTTPException(status_code=404, detail="Report not found")
@@ -511,7 +545,10 @@ async def get_doctor(doc_id: str):
     return doc
 
 @app.post("/api/doctors/{doc_id}/schedule")
-async def update_doctor_schedule(doc_id: str, req: ScheduleUpdateRequest):
+async def update_doctor_schedule(doc_id: str, req: ScheduleUpdateRequest, current_user: dict = Depends(get_current_user)):
+    require_doctor(current_user)
+    if current_user.get("doctor_id") and current_user.get("doctor_id") != doc_id:
+        raise HTTPException(status_code=403, detail="Cannot edit another doctor's schedule")
     updated = records_store.update_doctor_schedule(doc_id, req.available_days, req.available_time, req.off_dates)
     if not updated:
         raise HTTPException(status_code=404, detail="Doctor not found")
@@ -530,27 +567,36 @@ async def get_doctor_slots(doc_id: str, date: str):
     return info
 
 @app.post("/api/pairings")
-async def create_pairing(req: PairingRequest):
+async def create_pairing(req: PairingRequest, current_user: dict = Depends(get_current_user)):
     try:
-        pairing = records_store.create_pairing(req.patient_name, req.doctor_id, req.notes)
+        uid = current_user.get("uid") if current_user.get("role") != "doctor" else req.patient_uid
+        pairing = records_store.create_pairing(req.patient_name, req.doctor_id, req.notes, patient_uid=uid)
         return {"success": True, "pairing": pairing}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
 @app.get("/api/pairings")
-async def list_pairings(doctor_id: Optional[str] = None, patient_name: Optional[str] = None):
-    return records_store.list_pairings(doctor_id, patient_name)
+async def list_pairings(
+    doctor_id: Optional[str] = None,
+    patient_name: Optional[str] = None,
+    patient_uid: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    effective_uid = current_user.get("uid") if current_user.get("role") != "doctor" else patient_uid
+    return records_store.list_pairings(doctor_id, patient_name, patient_uid=effective_uid)
 
 @app.post("/api/appointments")
-async def book_appointment(req: AppointmentRequest):
+async def book_appointment(req: AppointmentRequest, current_user: dict = Depends(get_current_user)):
     verify_honeypot(req.bot_trap)
 
     doctor = records_store.get_doctor_by_id(req.doctor_id)
     if not doctor:
         raise HTTPException(status_code=404, detail="Selected doctor not found")
     
+    effective_uid = current_user.get("uid") if current_user.get("role") != "doctor" else (req.patient_uid or "")
     try:
         appt = records_store.book_appointment({
+            "patient_uid": effective_uid,
             "patient_name": req.patient_name,
             "patient_phone": req.patient_phone,
             "doctor_id": req.doctor_id,
@@ -571,12 +617,31 @@ async def book_appointment(req: AppointmentRequest):
 async def list_appointments(
     doctor_id: Optional[str] = None,
     patient_name: Optional[str] = None,
-    hospital_id: Optional[str] = None
+    hospital_id: Optional[str] = None,
+    patient_uid: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
 ):
-    return records_store.list_appointments(doctor_id, patient_name, hospital_id)
+    if current_user.get("role") == "doctor":
+        effective_doc = doctor_id or current_user.get("doctor_id")
+        return records_store.list_appointments(effective_doc, patient_name, hospital_id, patient_uid=patient_uid)
+    return records_store.list_appointments(doctor_id, patient_name, hospital_id, patient_uid=current_user.get("uid"))
 
 @app.post("/api/appointments/{appt_id}/status")
-async def update_appointment_status(appt_id: str, req: StatusUpdateRequest):
+async def update_appointment_status(appt_id: str, req: StatusUpdateRequest, current_user: dict = Depends(get_current_user)):
+    appt = records_store.get_appointment_by_id(appt_id)
+    if not appt:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+    if current_user.get("role") == "doctor":
+        doc_id = current_user.get("doctor_id")
+        if doc_id and appt.get("doctor_id") != doc_id:
+            raise HTTPException(status_code=403, detail="Cannot update another doctor's appointment")
+    else:
+        if req.status != "Cancellation Requested":
+            raise HTTPException(status_code=403, detail="Patients can only request cancellation")
+        appt_uid = appt.get("patient_uid") or ""
+        if appt_uid and appt_uid != current_user.get("uid"):
+            raise HTTPException(status_code=403, detail="Cannot modify another patient's appointment")
+
     success = records_store.update_appointment_status(appt_id, req.status)
     if not success:
         raise HTTPException(status_code=404, detail="Appointment not found")
@@ -596,16 +661,22 @@ async def get_hospital(hospital_id: str):
     return hosp
 
 @app.post("/api/hospitals/{hospital_id}/pair")
-async def pair_with_hospital(hospital_id: str, req: HospitalPairRequest):
+async def pair_with_hospital(hospital_id: str, req: HospitalPairRequest, current_user: dict = Depends(get_current_user)):
     try:
-        pairing = records_store.pair_patient_with_hospital(req.patient_name, hospital_id)
+        uid = current_user.get("uid") if current_user.get("role") != "doctor" else req.patient_uid
+        pairing = records_store.pair_patient_with_hospital(req.patient_name, hospital_id, patient_uid=uid)
         return {"success": True, "pairing": pairing}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
 @app.get("/api/hospital-pairings")
-async def list_hospital_pairings(patient_name: Optional[str] = None):
-    return records_store.list_hospital_pairings(patient_name)
+async def list_hospital_pairings(
+    patient_name: Optional[str] = None,
+    patient_uid: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    effective_uid = current_user.get("uid") if current_user.get("role") != "doctor" else patient_uid
+    return records_store.list_hospital_pairings(patient_name, patient_uid=effective_uid)
 
 @app.post("/api/hospitals/{hospital_id}/reports/deliver")
 async def deliver_hospital_report(hospital_id: str, req: HospitalDeliverReportRequest):

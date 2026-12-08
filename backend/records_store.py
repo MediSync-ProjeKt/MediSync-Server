@@ -342,6 +342,12 @@ class RecordsStore:
             for stmt in ddl_statements:
                 conn.execute(stmt)
 
+            for tbl in ("reports", "pairings", "hospital_pairings", "appointments"):
+                try:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN patient_uid TEXT DEFAULT ''")
+                except Exception:
+                    pass
+
             if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
                 for u in DEFAULT_USERS:
                     conn.execute(
@@ -565,21 +571,29 @@ class RecordsStore:
             row = conn.execute("SELECT * FROM hospitals WHERE id = ?", (hosp_id,)).fetchone()
             return self._row_to_hospital(row) if row else None
 
-    def pair_patient_with_hospital(self, patient_name: str, hospital_id: str) -> Dict[str, Any]:
+    def pair_patient_with_hospital(self, patient_name: str, hospital_id: str, patient_uid: Optional[str] = None) -> Dict[str, Any]:
         hosp = self.get_hospital_by_id(hospital_id)
         if not hosp:
             raise ValueError("Hospital not found")
 
+        uid_val = (patient_uid or "").strip()
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT * FROM hospital_pairings WHERE LOWER(patient_name) = ? AND hospital_id = ?",
-                (patient_name.lower(), hospital_id)
-            ).fetchone()
+            if uid_val:
+                existing = conn.execute(
+                    "SELECT * FROM hospital_pairings WHERE patient_uid = ? AND hospital_id = ?",
+                    (uid_val, hospital_id)
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM hospital_pairings WHERE LOWER(patient_name) = ? AND hospital_id = ?",
+                    (patient_name.lower(), hospital_id)
+                ).fetchone()
             if existing:
                 return existing
 
             pairing = {
                 "id": f"hp_{uuid.uuid4().hex[:8]}",
+                "patient_uid": uid_val,
                 "patient_name": patient_name,
                 "hospital_id": hospital_id,
                 "hospital_name": hosp["name"],
@@ -589,18 +603,23 @@ class RecordsStore:
             }
             conn.execute(
                 """
-                INSERT INTO hospital_pairings (id, patient_name, hospital_id, hospital_name, mrn, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO hospital_pairings (id, patient_uid, patient_name, hospital_id, hospital_name, mrn, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    pairing["id"], pairing["patient_name"], pairing["hospital_id"],
+                    pairing["id"], pairing["patient_uid"], pairing["patient_name"], pairing["hospital_id"],
                     pairing["hospital_name"], pairing["mrn"], pairing["status"], pairing["created_at"]
                 )
             )
             return pairing
 
-    def list_hospital_pairings(self, patient_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_hospital_pairings(self, patient_name: Optional[str] = None, patient_uid: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._connect() as conn:
+            if patient_uid:
+                return conn.execute(
+                    "SELECT * FROM hospital_pairings WHERE patient_uid = ?",
+                    (patient_uid,)
+                ).fetchall()
             if patient_name:
                 return conn.execute(
                     "SELECT * FROM hospital_pairings WHERE LOWER(patient_name) LIKE ?",
@@ -737,21 +756,29 @@ class RecordsStore:
 
     # ------------------ Pairing Operations (Layer 2) ------------------
 
-    def create_pairing(self, patient_name: str, doctor_id: str, notes: Optional[str] = None) -> Dict[str, Any]:
+    def create_pairing(self, patient_name: str, doctor_id: str, notes: Optional[str] = None, patient_uid: Optional[str] = None) -> Dict[str, Any]:
         doc = self.get_doctor_by_id(doctor_id)
         if not doc:
             raise ValueError("Doctor not found")
 
+        uid_val = (patient_uid or "").strip()
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT * FROM pairings WHERE LOWER(patient_name) = ? AND doctor_id = ?",
-                (patient_name.lower(), doctor_id)
-            ).fetchone()
+            if uid_val:
+                existing = conn.execute(
+                    "SELECT * FROM pairings WHERE patient_uid = ? AND doctor_id = ?",
+                    (uid_val, doctor_id)
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM pairings WHERE LOWER(patient_name) = ? AND doctor_id = ?",
+                    (patient_name.lower(), doctor_id)
+                ).fetchone()
             if existing:
                 return existing
 
             pairing = {
                 "id": f"pair_{uuid.uuid4().hex[:8]}",
+                "patient_uid": uid_val,
                 "patient_name": patient_name,
                 "doctor_id": doctor_id,
                 "doctor_name": doc["name"],
@@ -763,24 +790,27 @@ class RecordsStore:
             }
             conn.execute(
                 """
-                INSERT INTO pairings (id, patient_name, doctor_id, doctor_name, specialty, hospital, status, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO pairings (id, patient_uid, patient_name, doctor_id, doctor_name, specialty, hospital, status, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    pairing["id"], pairing["patient_name"], pairing["doctor_id"],
+                    pairing["id"], pairing["patient_uid"], pairing["patient_name"], pairing["doctor_id"],
                     pairing["doctor_name"], pairing["specialty"], pairing["hospital"],
                     pairing["status"], pairing["notes"], pairing["created_at"]
                 )
             )
             return pairing
 
-    def list_pairings(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_pairings(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, patient_uid: Optional[str] = None) -> List[Dict[str, Any]]:
         query = "SELECT * FROM pairings WHERE 1=1"
         params: List[Any] = []
         if doctor_id:
             query += " AND doctor_id = ?"
             params.append(doctor_id)
-        if patient_name:
+        if patient_uid:
+            query += " AND patient_uid = ?"
+            params.append(patient_uid)
+        elif patient_name:
             query += " AND LOWER(patient_name) LIKE ?"
             params.append(f"%{patient_name.lower()}%")
         with self._connect() as conn:
@@ -805,10 +835,11 @@ class RecordsStore:
             conn.execute(
                 """
                 INSERT INTO reports
-                (id, token, patient_name, filename, file_path, report_type, source, report_notes, extracted_raw_text, analysis_json, doctor_notes_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, token, patient_uid, patient_name, filename, file_path, report_type, source, report_notes, extracted_raw_text, analysis_json, doctor_notes_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     token = EXCLUDED.token,
+                    patient_uid = EXCLUDED.patient_uid,
                     patient_name = EXCLUDED.patient_name,
                     filename = EXCLUDED.filename,
                     file_path = EXCLUDED.file_path,
@@ -821,7 +852,8 @@ class RecordsStore:
                     created_at = EXCLUDED.created_at
                 """,
                 (
-                    report_id, token, report_data.get("patient_name", "Anonymous Patient"),
+                    report_id, token, report_data.get("patient_uid", ""),
+                    report_data.get("patient_name", "Anonymous Patient"),
                     report_data.get("filename", ""), report_data.get("file_path", ""),
                     report_type, source, report_data.get("report_notes"),
                     report_data.get("extracted_raw_text", ""),
@@ -846,10 +878,13 @@ class RecordsStore:
             ).fetchone()
             return self._row_to_report(row) if row else None
 
-    def list_reports(self, patient_name: Optional[str] = None, report_type: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_reports(self, patient_name: Optional[str] = None, report_type: Optional[str] = None, patient_uid: Optional[str] = None) -> List[Dict[str, Any]]:
         query = "SELECT * FROM reports WHERE 1=1"
         params: List[Any] = []
-        if patient_name:
+        if patient_uid:
+            query += " AND patient_uid = ?"
+            params.append(patient_uid)
+        elif patient_name:
             query += " AND LOWER(patient_name) LIKE ?"
             params.append(f"%{patient_name.lower()}%")
         if report_type:
@@ -913,10 +948,17 @@ class RecordsStore:
                 if weekday not in (doc.get("available_days") or []):
                     raise ValueError(f"Doctor does not hold clinic on {weekday}")
 
-            same_day_existing = conn.execute(
-                "SELECT id FROM appointments WHERE LOWER(patient_name) = ? AND doctor_id = ? AND date = ? AND status != 'Cancelled'",
-                (appointment_data.get("patient_name", "").strip().lower(), doc_id, date_str)
-            ).fetchone()
+            patient_uid_val = (appointment_data.get("patient_uid") or "").strip()
+            if patient_uid_val:
+                same_day_existing = conn.execute(
+                    "SELECT id FROM appointments WHERE patient_uid = ? AND doctor_id = ? AND date = ? AND status != 'Cancelled'",
+                    (patient_uid_val, doc_id, date_str)
+                ).fetchone()
+            else:
+                same_day_existing = conn.execute(
+                    "SELECT id FROM appointments WHERE LOWER(patient_name) = ? AND doctor_id = ? AND date = ? AND status != 'Cancelled'",
+                    (appointment_data.get("patient_name", "").strip().lower(), doc_id, date_str)
+                ).fetchone()
             if same_day_existing:
                 raise ValueError(f"You already have an active appointment with this doctor on {date_str}")
 
@@ -931,11 +973,12 @@ class RecordsStore:
                 conn.execute(
                     """
                     INSERT INTO appointments
-                    (id, patient_name, patient_phone, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, patient_uid, patient_name, patient_phone, doctor_id, doctor_name, doctor_specialty, hospital, date, time, reason, report_token, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         appt_id,
+                        patient_uid_val,
                         appointment_data.get("patient_name", ""),
                         appointment_data.get("patient_phone", ""),
                         doc_id,
@@ -956,13 +999,16 @@ class RecordsStore:
                 raise
         return appointment_data
 
-    def list_appointments(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, hospital_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_appointments(self, doctor_id: Optional[str] = None, patient_name: Optional[str] = None, hospital_id: Optional[str] = None, patient_uid: Optional[str] = None) -> List[Dict[str, Any]]:
         query = "SELECT * FROM appointments WHERE 1=1"
         params: List[Any] = []
         if doctor_id:
             query += " AND doctor_id = ?"
             params.append(doctor_id)
-        if patient_name:
+        if patient_uid:
+            query += " AND patient_uid = ?"
+            params.append(patient_uid)
+        elif patient_name:
             query += " AND LOWER(patient_name) LIKE ?"
             params.append(f"%{patient_name.lower()}%")
         if hospital_id:
@@ -973,6 +1019,10 @@ class RecordsStore:
         query += " ORDER BY date ASC, time ASC"
         with self._connect() as conn:
             return conn.execute(query, params).fetchall()
+
+    def get_appointment_by_id(self, appt_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM appointments WHERE id = ?", (appt_id,)).fetchone()
 
     def update_appointment_status(self, appt_id: str, new_status: str) -> bool:
         with self._connect() as conn:

@@ -1,7 +1,12 @@
+import base64
+import hashlib
+import hmac
+import json
+import os
 import time
 from collections import defaultdict
-from typing import Dict, List, Optional
-from fastapi import Request, HTTPException
+from typing import Any, Dict, List, Optional
+from fastapi import Header, Request, HTTPException
 from fastapi.responses import JSONResponse
 
 # Known scraper, automated vulnerability scanner, and hostile bot signatures
@@ -123,4 +128,71 @@ def verify_honeypot(trap_value: Optional[str]):
             status_code=400,
             detail="Automated bot submission detected via honeypot trap."
         )
+
+
+# ----------------- Signed HS256 JWT Authentication & RBAC -----------------
+
+JWT_SECRET = os.getenv("MEDISYNC_JWT_SECRET", "medisync-dev-secret-change-in-prod")
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(s: str) -> bytes:
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+
+def create_access_token(user: Dict[str, Any], expires_seconds: int = 259200) -> str:
+    """Issues an HS256 JWT containing uid, role, email, name, doctor_id, and exp."""
+    header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8"))
+    now = int(time.time())
+    payload_dict = {
+        "uid": user.get("uid", ""),
+        "role": user.get("role", "patient"),
+        "email": user.get("email", ""),
+        "name": user.get("name", ""),
+        "doctor_id": user.get("doctor_id"),
+        "iat": now,
+        "exp": now + expires_seconds,
+    }
+    payload = _b64url_encode(json.dumps(payload_dict).encode("utf-8"))
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url_encode(sig)}"
+
+
+def verify_access_token(token: str) -> Dict[str, Any]:
+    """Verifies an HS256 JWT signature and expiration, returning the payload claims."""
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise ValueError("Malformed token")
+        header_b64, payload_b64, sig_b64 = parts
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        expected_sig = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected_sig, _b64url_decode(sig_b64)):
+            raise ValueError("Invalid signature")
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("Token expired")
+        return payload
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
+
+
+async def get_current_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    """FastAPI dependency that requires a valid Bearer JWT."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required (missing Bearer token)")
+    token = authorization.split(" ", 1)[1].strip()
+    return verify_access_token(token)
+
+
+def require_doctor(user: Dict[str, Any]) -> Dict[str, Any]:
+    if user.get("role") != "doctor":
+        raise HTTPException(status_code=403, detail="Doctor role required for this action")
+    return user
+
 
