@@ -163,6 +163,21 @@ def create_access_token(user: Dict[str, Any], expires_seconds: int = 259200) -> 
     return f"{header}.{payload}.{_b64url_encode(sig)}"
 
 
+def create_share_token(claims: Dict[str, Any], expires_seconds: int = 900) -> str:
+    """Issues a short-lived HS256 JWT (default 15 min) for QR/token medical data sharing."""
+    header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8"))
+    now = int(time.time())
+    payload_dict = {
+        **claims,
+        "iat": now,
+        "exp": now + expires_seconds,
+    }
+    payload = _b64url_encode(json.dumps(payload_dict).encode("utf-8"))
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = hmac.new(JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url_encode(sig)}"
+
+
 def verify_access_token(token: str) -> Dict[str, Any]:
     """Verifies an HS256 JWT signature and expiration, returning the payload claims."""
     try:

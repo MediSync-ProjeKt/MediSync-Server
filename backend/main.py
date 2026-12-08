@@ -19,9 +19,11 @@ from backend.voice_pipeline import voice_pipeline
 from backend.rag_chatbot import rag_chatbot
 from backend.security import (
     create_access_token,
+    create_share_token,
     get_current_user,
     inspect_request_for_bots,
     require_doctor,
+    verify_access_token,
     verify_honeypot,
 )
 
@@ -152,6 +154,9 @@ class AppointmentRequest(BaseModel):
 
 class StatusUpdateRequest(BaseModel):
     status: str
+
+class ShareRedeemRequest(BaseModel):
+    token: str
 
 class VoiceQueryRequest(BaseModel):
     query_text: str
@@ -646,6 +651,112 @@ async def update_appointment_status(appt_id: str, req: StatusUpdateRequest, curr
     if not success:
         raise HTTPException(status_code=404, detail="Appointment not found")
     return {"message": f"Appointment status updated to {req.status}"}
+
+
+# ----------------- Scoped 15-Min JWT Medical Data Share -----------------
+
+@app.post("/api/appointments/{appt_id}/share-token")
+async def create_appointment_share_token(appt_id: str, current_user: dict = Depends(get_current_user)):
+    appt = records_store.get_appointment_by_id(appt_id)
+    if not appt:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+    appt_uid = appt.get("patient_uid") or ""
+    if appt_uid and appt_uid != current_user.get("uid"):
+        raise HTTPException(status_code=403, detail="Cannot share data for another patient's appointment")
+    if appt.get("status") == "Cancelled":
+        raise HTTPException(status_code=400, detail="Cannot share data for a cancelled appointment")
+
+    jwt_token = create_share_token(
+        {
+            "scope": "appointment_share",
+            "appointment_id": appt_id,
+            "doctor_id": appt.get("doctor_id", ""),
+            "doctor_name": appt.get("doctor_name", ""),
+            "patient_uid": appt_uid or current_user.get("uid", ""),
+            "patient_name": appt.get("patient_name") or current_user.get("name", ""),
+        },
+        expires_seconds=900,
+    )
+    return {
+        "share_token": jwt_token,
+        "expires_in_seconds": 900,
+        "doctor_id": appt.get("doctor_id", ""),
+        "doctor_name": appt.get("doctor_name", ""),
+        "qr_payload": f"medisync://share?jwt={jwt_token}",
+    }
+
+
+@app.post("/api/reports/{report_id}/share-token")
+async def create_report_share_token(report_id: str, current_user: dict = Depends(get_current_user)):
+    report = records_store.get_report(report_id) or records_store.get_report_by_token(report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    rec_uid = report.get("patient_uid") or ""
+    if rec_uid and rec_uid != current_user.get("uid") and current_user.get("role") != "doctor":
+        raise HTTPException(status_code=403, detail="Cannot share another patient's report")
+
+    jwt_token = create_share_token(
+        {
+            "scope": "single_report",
+            "report_id": report["id"],
+            "patient_uid": rec_uid or current_user.get("uid", ""),
+            "patient_name": report.get("patient_name") or current_user.get("name", ""),
+        },
+        expires_seconds=900,
+    )
+    return {
+        "share_token": jwt_token,
+        "expires_in_seconds": 900,
+        "report_id": report["id"],
+        "qr_payload": f"medisync://share?jwt={jwt_token}",
+    }
+
+
+@app.post("/api/share/redeem")
+async def redeem_share_token(req: ShareRedeemRequest, current_user: dict = Depends(get_current_user)):
+    require_doctor(current_user)
+    raw = req.token.strip()
+    if "jwt=" in raw:
+        raw = raw.split("jwt=", 1)[1].split("&", 1)[0].strip()
+    claims = verify_access_token(raw)
+    scope = claims.get("scope")
+
+    if scope == "appointment_share":
+        target_doc_id = claims.get("doctor_id", "")
+        caller_doc_id = current_user.get("doctor_id")
+        if caller_doc_id and target_doc_id and caller_doc_id != target_doc_id:
+            raise HTTPException(
+                status_code=403,
+                detail="This 15-minute pass is restricted to the designated appointment doctor.",
+            )
+        patient_uid = claims.get("patient_uid", "")
+        patient_name = claims.get("patient_name", "")
+        medical_profile = records_store.get_medical_profile(patient_uid) if patient_uid else None
+        reports = records_store.list_reports(
+            patient_uid=patient_uid if patient_uid else None,
+            patient_name=None if patient_uid else patient_name,
+        )
+        return {
+            "scope": "appointment_share",
+            "patient_name": patient_name,
+            "patient_uid": patient_uid,
+            "appointment_id": claims.get("appointment_id"),
+            "doctor_id": target_doc_id,
+            "medical_profile": medical_profile,
+            "reports": reports,
+        }
+
+    if scope == "single_report":
+        report = records_store.get_report(claims.get("report_id", ""))
+        if not report:
+            raise HTTPException(status_code=404, detail="Shared report no longer exists")
+        return {
+            "scope": "single_report",
+            "patient_name": claims.get("patient_name") or report.get("patient_name", ""),
+            "report": report,
+        }
+
+    raise HTTPException(status_code=400, detail="Unsupported share token scope")
 
 # ----------------- Layer 3: Hospital Administration Client -----------------
 

@@ -136,3 +136,90 @@ def test_same_name_patients_isolated_by_uid():
     list1 = client.get("/api/appointments", headers=h1).json()
     assert all(a["patient_uid"] == p1["uid"] for a in list1)
     assert len(list1) == 1
+
+
+def test_appointment_share_jwt_restricted_to_designated_doctor_and_single_report_jwt():
+    from backend.security import create_access_token, rate_limiter
+    rate_limiter.post_requests.clear()
+    rate_limiter.requests.clear()
+
+    patient, p_token = _register_and_token("patient", "Share Test Patient")
+    p_headers = {"Authorization": f"Bearer {p_token}", "User-Agent": "MediSyncTest/1.0"}
+
+    d1_token = create_access_token({
+        "uid": "usr_doc_1",
+        "role": "doctor",
+        "email": "doc1@medisync.test",
+        "name": "Dr. Sarah Jenkins",
+        "doctor_id": "doc_1",
+    })
+    d2_token = create_access_token({
+        "uid": "usr_doc_2",
+        "role": "doctor",
+        "email": "doc2@medisync.test",
+        "name": "Dr. Rajiv Mehta",
+        "doctor_id": "doc_2",
+    })
+    d1_headers = {"Authorization": f"Bearer {d1_token}", "User-Agent": "MediSyncTest/1.0"}
+    d2_headers = {"Authorization": f"Bearer {d2_token}", "User-Agent": "MediSyncTest/1.0"}
+
+    # Upload 2 reports for this patient
+    rep1 = client.post(
+        "/api/analyze-report",
+        data={"patient_name": patient["name"], "patient_uid": patient["uid"]},
+        files={"file": ("cbc1.txt", b"Hemoglobin: 13.5 g/dL\nWBC: 6.2 K/uL", "text/plain")},
+        headers={"User-Agent": "MediSyncTest/1.0"},
+    )
+    assert rep1.status_code == 200, rep1.text
+    rep1_id = rep1.json()["report_id"]
+
+    # Book appointment with doc_1
+    open_date, open_slots = _find_open_monday_slots("doc_1", start_year=2028)
+    appt_res = client.post(
+        "/api/appointments",
+        json={
+            "patient_name": patient["name"],
+            "patient_phone": "555-0199",
+            "doctor_id": "doc_1",
+            "date": open_date,
+            "time": open_slots[0],
+            "reason": "Share test",
+        },
+        headers=p_headers,
+    )
+    assert appt_res.status_code == 200, appt_res.text
+    appt_id = appt_res.json()["appointment"]["id"]
+
+    # Generate 15-min appointment share JWT
+    share_res = client.post(f"/api/appointments/{appt_id}/share-token", headers=p_headers)
+    assert share_res.status_code == 200, share_res.text
+    appt_jwt = share_res.json()["share_token"]
+    assert share_res.json()["expires_in_seconds"] == 900
+
+    # Wrong doctor (doc_2) is rejected (403)
+    wrong_doc = client.post("/api/share/redeem", json={"token": f"medisync://share?jwt={appt_jwt}"}, headers=d2_headers)
+    assert wrong_doc.status_code == 403
+
+    # Designated doctor (doc_1) succeeds and gets medical_profile + reports
+    right_doc = client.post("/api/share/redeem", json={"token": f"medisync://share?jwt={appt_jwt}"}, headers=d1_headers)
+    assert right_doc.status_code == 200, right_doc.text
+    body = right_doc.json()
+    assert body["scope"] == "appointment_share"
+    assert body["patient_name"] == patient["name"]
+    assert isinstance(body["reports"], list) and len(body["reports"]) >= 1
+
+    # Generate single-report share JWT
+    rep_share = client.post(f"/api/reports/{rep1_id}/share-token", headers=p_headers)
+    assert rep_share.status_code == 200, rep_share.text
+    rep_jwt = rep_share.json()["share_token"]
+
+    # Any doctor (including doc_2) can redeem single-report JWT and gets ONLY patient_name + that report
+    rep_redeem = client.post("/api/share/redeem", json={"token": rep_jwt}, headers=d2_headers)
+    assert rep_redeem.status_code == 200, rep_redeem.text
+    rep_body = rep_redeem.json()
+    assert rep_body["scope"] == "single_report"
+    assert rep_body["patient_name"] == patient["name"]
+    assert rep_body["report"]["id"] == rep1_id
+    assert "reports" not in rep_body
+    assert "medical_profile" not in rep_body
+
