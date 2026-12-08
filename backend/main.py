@@ -636,6 +636,8 @@ async def update_appointment_status(appt_id: str, req: StatusUpdateRequest, curr
     appt = records_store.get_appointment_by_id(appt_id)
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.get("status") == "Completed":
+        raise HTTPException(status_code=400, detail="Completed visits are finalized and their status cannot be changed.")
     if current_user.get("role") == "doctor":
         doc_id = current_user.get("doctor_id")
         if doc_id and appt.get("doctor_id") != doc_id:
@@ -660,6 +662,8 @@ async def create_appointment_share_token(appt_id: str, current_user: dict = Depe
     appt = records_store.get_appointment_by_id(appt_id)
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.get("status") == "Completed":
+        raise HTTPException(status_code=400, detail="Completed visits are finalized and their status cannot be changed.")
     appt_uid = appt.get("patient_uid") or ""
     if appt_uid and appt_uid != current_user.get("uid"):
         raise HTTPException(status_code=403, detail="Cannot share data for another patient's appointment")
