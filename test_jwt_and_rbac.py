@@ -31,6 +31,22 @@ def test_unauthenticated_protected_endpoints_return_401():
     assert client.post("/api/doctors/doc_1/schedule", json={"available_days": ["Mon"]}).status_code == 401
 
 
+def _find_open_monday_slots(doctor_id: str = "doc_1", start_year: int = 2027):
+    from datetime import date, timedelta
+    d = date(start_year, 4, 5)
+    while d.weekday() != 0:
+        d += timedelta(days=1)
+    for _ in range(52):
+        date_str = d.isoformat()
+        res = client.get(f"/api/doctors/{doctor_id}/slots?date={date_str}")
+        if res.status_code == 200:
+            slots = [s["time"] for s in res.json().get("slots", []) if s.get("available")]
+            if len(slots) >= 2:
+                return date_str, slots
+        d += timedelta(days=7)
+    raise AssertionError("No open Monday slots found")
+
+
 def test_patient_cannot_edit_doctor_schedule_or_confirm_appointment():
     patient, p_token = _register_and_token("patient", "Test Patient")
     headers = {"Authorization": f"Bearer {p_token}", "User-Agent": "MediSyncTest/1.0"}
@@ -42,15 +58,16 @@ def test_patient_cannot_edit_doctor_schedule_or_confirm_appointment():
     )
     assert sched_res.status_code == 403
 
-    # Book an appointment for this patient on a far future Monday
+    open_date, open_slots = _find_open_monday_slots("doc_1")
+    # Book an appointment for this patient on an open future Monday
     book_res = client.post(
         "/api/appointments",
         json={
             "patient_name": patient["name"],
             "patient_phone": "555-0199",
             "doctor_id": "doc_1",
-            "date": "2027-03-01",
-            "time": "10:00 AM",
+            "date": open_date,
+            "time": open_slots[0],
             "reason": "Routine check",
         },
         headers=headers,
@@ -84,15 +101,16 @@ def test_same_name_patients_isolated_by_uid():
     h1 = {"Authorization": f"Bearer {t1}", "User-Agent": "MediSyncTest/1.0"}
     h2 = {"Authorization": f"Bearer {t2}", "User-Agent": "MediSyncTest/1.0"}
 
-    # Patient 1 books doc_1 on 2027-03-08
+    open_date, open_slots = _find_open_monday_slots("doc_1", start_year=2027)
+    # Patient 1 books doc_1
     r1 = client.post(
         "/api/appointments",
         json={
             "patient_name": shared_name,
             "patient_phone": "555-0101",
             "doctor_id": "doc_1",
-            "date": "2027-03-08",
-            "time": "09:30 AM",
+            "date": open_date,
+            "time": open_slots[0],
             "reason": "Checkup 1",
         },
         headers=h1,
@@ -106,8 +124,8 @@ def test_same_name_patients_isolated_by_uid():
             "patient_name": shared_name,
             "patient_phone": "555-0102",
             "doctor_id": "doc_1",
-            "date": "2027-03-08",
-            "time": "10:00 AM",
+            "date": open_date,
+            "time": open_slots[1],
             "reason": "Checkup 2",
         },
         headers=h2,

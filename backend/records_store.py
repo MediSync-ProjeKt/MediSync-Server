@@ -343,10 +343,12 @@ class RecordsStore:
                 conn.execute(stmt)
 
             for tbl in ("reports", "pairings", "hospital_pairings", "appointments"):
-                try:
-                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN patient_uid TEXT DEFAULT ''")
-                except Exception:
-                    pass
+                if self._database_url:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS patient_uid TEXT DEFAULT ''")
+                else:
+                    cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                    if "patient_uid" not in cols:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN patient_uid TEXT DEFAULT ''")
 
             if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
                 for u in DEFAULT_USERS:
